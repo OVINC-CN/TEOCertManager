@@ -134,6 +134,7 @@ class CertificateJob:
 
         reason = "当前证书为空"
         if domain.current_cert_id is not None:
+            threshold = self.settings.renewal_threshold
             certificate = self.database.certificate(domain.current_cert_id)
             if certificate.deleted_at is not None:
                 reason = "当前证书已删除"
@@ -164,8 +165,8 @@ class CertificateJob:
                             certificate.cert_id,
                             exc,
                         )
-                elif certificate.needs_renewal(datetime.now(UTC)):
-                    reason = "剩余有效期不足三分之一"
+                elif certificate.needs_renewal(datetime.now(UTC), threshold):
+                    reason = f"剩余有效期比例低于 {threshold.normalize():f}"
                 else:
                     LOG.info(
                         "当前证书已部署且无需续签 domain=%s cert_id=%s",

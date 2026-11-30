@@ -4,7 +4,7 @@
 
 ## 初始化 MySQL
 
-在准备好的 MySQL 8 数据库中由运维执行 `support-files/sql/0001_init.sql`。后续按文件编号依次执行。Job 的数据库账号需要读写这些表的权限。
+在准备好的 MySQL 8 数据库中，由运维按编号依次执行 `support-files/sql/` 下的脚本。已经执行过 `0001_init.sql` 的数据库从 `0002_add_renewal_threshold.sql` 继续升级。Job 的数据库账号需要读写这些表的权限。
 
 通过运维渠道填入 `job_settings` 的唯一一行，并添加已接入 EdgeOne 的域名。下列占位值由运维替换，正式凭据通过参数化操作录入。
 
@@ -17,6 +17,8 @@ VALUES ('<TEO Zone ID>', 'www.example.com', 'example.com');
 ```
 
 `tencent_session_token` 可用于临时凭据。`certificate_curve` 默认是 `secp384r1`。`certificate_validity_days` 默认是 `90`，`200` 和旧参数 `365` 选择 ZeroSSL 年度档位。签发的实际有效期取自证书。HTTP 超时和轮询时长可在 `job_settings` 中修改。
+
+`job_settings.renewal_threshold` 是介于 `0` 和 `1` 之间的小数，默认 `0.333333333333333333`。例如设为 `0.3` 后，仅在剩余有效期低于总有效期的 30% 时续签。修改后从下一次运行生效。
 
 腾讯云账号需要 DNSPod 的 `DescribeRecordList`、`DescribeRecord`、`CreateRecord`、`DeleteRecord`，SSL 的 `UploadCertificate`、`DescribeCertificate`、`DeleteCertificate`，以及 EdgeOne 的 `DescribeAccelerationDomains`、`ModifyHostsCertificate` 权限。仓库中的 Job 每个域名管理一张 TEO 服务端证书，绑定时向 TEO 提交该证书 ID。
 

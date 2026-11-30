@@ -113,6 +113,8 @@ class Database:
             or settings.certificate_validity_days not in (90, 200, 365)
         ):
             raise JobError("读取任务配置", "InvalidCertificateSettings")
+        if not 0 < settings.renewal_threshold < 1:
+            raise JobError("读取任务配置", "InvalidRenewalThreshold")
         return settings
 
     def domains(self) -> list[Domain]:

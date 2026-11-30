@@ -2,7 +2,8 @@
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta
+from decimal import Decimal
 
 
 class JobError(Exception):
@@ -43,6 +44,7 @@ class Settings:
     poll_interval_seconds: int
     issuance_wait_seconds: int
     deployment_wait_seconds: int
+    renewal_threshold: Decimal
 
 
 @dataclass(frozen=True)
@@ -65,9 +67,13 @@ class Certificate:
     not_after: datetime
     deleted_at: datetime | None = None
 
-    def needs_renewal(self, now: datetime) -> bool:
-        """仅当剩余有效期严格小于总有效期的三分之一时续签。"""
-        return (self.not_after - now) * 3 < self.not_after - self.not_before
+    def needs_renewal(self, now: datetime, threshold: Decimal) -> bool:
+        """以整数微秒比较剩余有效期比例，恰好等于阈值时跳过续签。"""
+        numerator, denominator = threshold.as_integer_ratio()
+        microsecond = timedelta(microseconds=1)
+        remaining = (self.not_after - now) // microsecond
+        lifetime = (self.not_after - self.not_before) // microsecond
+        return remaining * denominator < lifetime * numerator
 
 
 @dataclass(frozen=True)

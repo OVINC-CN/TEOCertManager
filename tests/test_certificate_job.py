@@ -7,6 +7,7 @@ import time
 import unittest
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -22,7 +23,17 @@ from teocertmanager.zerossl import IssuedCertificate, ZeroSSL, create_csr
 
 DOMAIN = Domain(1, "zone-test", "www.example.com", "example.com", None)
 SETTINGS = Settings(
-    "test-ak", "test-sk", None, "test-key", "secp384r1", 90, 15, 1, 2, 2
+    "test-ak",
+    "test-sk",
+    None,
+    "test-key",
+    "secp384r1",
+    90,
+    15,
+    1,
+    2,
+    2,
+    renewal_threshold=Decimal("0.333333333333333333"),
 )
 NOW = datetime.now(UTC)
 CERTIFICATE = Certificate(
@@ -43,12 +54,41 @@ class CertificateJobTest(unittest.TestCase):
         self.database.certificate.return_value = CERTIFICATE
 
     def test_renewal_boundary(self):
-        """恰好三分之一时跳过，越过边界后续签。"""
-        certificate = Certificate(
-            "cert-boundary", NOW - timedelta(days=60), NOW + timedelta(days=30)
+        """剩余时间恰好在三分之一或 30% 的边界时跳过续签。"""
+        for threshold, remaining_days in (
+            (SETTINGS.renewal_threshold, 30),
+            (Decimal("0.3"), 27),
+        ):
+            with self.subTest(threshold=threshold):
+                expires = NOW + timedelta(days=remaining_days)
+                certificate = Certificate(
+                    "cert-boundary", expires - timedelta(days=90), expires
+                )
+                self.assertFalse(certificate.needs_renewal(NOW, threshold))
+                self.assertTrue(
+                    certificate.needs_renewal(
+                        NOW + timedelta(microseconds=1), threshold
+                    )
+                )
+
+    def test_renewal_uses_configured_threshold(self):
+        """剩余 32% 时，阈值为 0.3 则跳过，恢复默认阈值则续签。"""
+        domain = replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
+        self.database.certificate.return_value = replace(
+            CERTIFICATE,
+            not_before=NOW - timedelta(days=68),
+            not_after=NOW + timedelta(days=32),
         )
-        self.assertFalse(certificate.needs_renewal(NOW))
-        self.assertTrue(certificate.needs_renewal(NOW + timedelta(microseconds=1)))
+        self.cloud.host_certificate_status.return_value = "deployed"
+
+        self.job.settings = replace(SETTINGS, renewal_threshold=Decimal("0.3"))
+        self.assertTrue(self.job.process_domain(domain))
+        self.database.start_order.assert_not_called()
+
+        self.job.settings = SETTINGS
+        with patch.object(self.job, "_process_order", return_value=False):
+            self.assertFalse(self.job.process_domain(domain))
+        self.database.start_order.assert_called_once()
 
     def test_rebind_current_certificate(self):
         """当 TEO 未部署当前证书时优先重绑已有 ID。"""
