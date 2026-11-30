@@ -1,0 +1,191 @@
+"""调用 ZeroSSL REST API 并校验签发的证书。"""
+
+import re
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+
+import requests
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+from .models import JobError, Settings
+
+
+def normalize_dns(name: str) -> str:
+    """统一 DNS 名称的大小写和结尾点。"""
+    return name.rstrip(".").lower()
+
+
+def create_csr(domain: str, curve: str) -> tuple[bytes, bytes]:
+    """为单个域名生成 P-384 私钥和用 SHA-384 签名的 CSR。"""
+    if curve != "secp384r1":
+        raise JobError("生成证书请求", "UnsupportedCertificateCurve")
+    try:
+        private_key = ec.generate_private_key(ec.SECP384R1())
+        csr = (
+            x509.CertificateSigningRequestBuilder()
+            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, domain)]))
+            .add_extension(
+                x509.SubjectAlternativeName([x509.DNSName(domain)]), critical=False
+            )
+            .sign(private_key, hashes.SHA384())
+        )
+    except ValueError, TypeError:
+        raise JobError("生成证书请求", "InvalidCertificateRequest") from None
+    private_pem = private_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    )
+    return private_pem, csr.public_bytes(serialization.Encoding.PEM)
+
+
+@dataclass(frozen=True)
+class IssuedCertificate:
+    """已校验的完整证书链和叶子证书有效期。"""
+
+    fullchain: str
+    not_before: datetime
+    not_after: datetime
+
+
+class ZeroSSL:
+    """封装证书申请、DNS 验证、状态查询和证书下载。"""
+
+    def __init__(self, settings: Settings, session: requests.Session) -> None:
+        """使用数据库提供的 API 密钥和超时设置。"""
+        self.api_key = settings.zerossl_api_key
+        self.timeout = settings.http_timeout_seconds
+        self.session = session
+
+    def _request(
+        self, method: str, path: str, stage: str, data: dict | None = None
+    ) -> dict[str, Any]:
+        """只解析服务端错误码，原始响应及带密钥的请求地址留在客户端内。"""
+        try:
+            response = self.session.request(
+                method,
+                f"https://api.zerossl.com/{path}",
+                params={"access_key": self.api_key},
+                data=data,
+                timeout=self.timeout,
+                allow_redirects=False,
+            )
+        except requests.RequestException as exc:
+            raise JobError(stage, type(exc).__name__) from None
+
+        try:
+            body = response.json()
+        except ValueError:
+            raise JobError(
+                stage,
+                f"HTTP{response.status_code}" if not response.ok else "InvalidJSON",
+            ) from None
+        if not isinstance(body, dict):
+            raise JobError(stage, "InvalidResponse")
+        if body.get("success") is False:
+            error = body.get("error")
+            error = error if isinstance(error, dict) else {}
+            code = error.get("type") or error.get("code") or "ZeroSSLRejected"
+            raise JobError(stage, str(code))
+        if not 200 <= response.status_code < 300:
+            raise JobError(stage, f"HTTP{response.status_code}")
+        return body
+
+    def create(self, domain: str, csr: bytes, days: int) -> dict[str, Any]:
+        """创建只包含配置域名的签发订单，并校验返回的订单 ID。"""
+        certificate = self._request(
+            "POST",
+            "certificates",
+            "创建 ZeroSSL 订单",
+            {
+                "certificate_domains": domain,
+                "certificate_csr": csr.decode("ascii"),
+                "certificate_validity_days": days,
+                "strict_domains": 1,
+            },
+        )
+        order_id = certificate.get("id")
+        if not isinstance(order_id, str) or not re.fullmatch(
+            r"[a-zA-Z0-9_-]{1,64}", order_id
+        ):
+            raise JobError("创建 ZeroSSL 订单", "MissingZeroSSLOrderId")
+        return certificate
+
+    def get(self, order_id: str) -> dict[str, Any]:
+        """读取订单的最新签发状态。"""
+        return self._request("GET", f"certificates/{order_id}", "查询 ZeroSSL 订单")
+
+    def verify(self, order_id: str) -> dict[str, Any] | None:
+        """触发 CNAME 验证，权威解析尚未可见时交给任务继续轮询。"""
+        try:
+            return self._request(
+                "POST",
+                f"certificates/{order_id}/challenges",
+                "验证 ZeroSSL 域名",
+                {
+                    "validation_method": "CNAME_CSR_HASH",
+                },
+            )
+        except JobError as exc:
+            if exc.code == "domain_control_validation_failed":
+                return None
+            raise
+
+    @staticmethod
+    def challenge(certificate: dict[str, Any], domain: str) -> tuple[str, str]:
+        """从当前订单读取填写到 DNSPod 的 CNAME 主机名和目标值。"""
+        try:
+            records = certificate["validation"]["other_methods"]
+            record = records.get(domain) or records[domain.removeprefix("*.")]
+            return normalize_dns(record["cname_validation_p1"]), normalize_dns(
+                record["cname_validation_p2"]
+            )
+        except AttributeError, KeyError, TypeError:
+            raise JobError("读取 ZeroSSL 验证记录", "InvalidCnameChallenge") from None
+
+    def download(
+        self, order_id: str, domain: str, private_key: bytes
+    ) -> IssuedCertificate:
+        """下载证书链，并在上传前检查域名、曲线、私钥和有效期。"""
+        body = self._request(
+            "GET", f"certificates/{order_id}/download/json", "下载 ZeroSSL 证书"
+        )
+        try:
+            leaf_pem = body["certificate.crt"].strip()
+            chain_pem = body["ca_bundle.crt"].strip()
+            certificate = x509.load_pem_x509_certificate(leaf_pem.encode("ascii"))
+            x509.load_pem_x509_certificates(chain_pem.encode("ascii"))
+            key = serialization.load_pem_private_key(private_key, password=None)
+            san = certificate.extensions.get_extension_for_class(
+                x509.SubjectAlternativeName
+            ).value
+        except AttributeError, KeyError, TypeError, ValueError, x509.ExtensionNotFound:
+            raise JobError("校验 ZeroSSL 证书", "InvalidCertificatePayload") from None
+
+        public_key = certificate.public_key()
+        if domain not in {
+            normalize_dns(value) for value in san.get_values_for_type(x509.DNSName)
+        }:
+            raise JobError("校验 ZeroSSL 证书", "CertificateDomainMismatch")
+        if (
+            not isinstance(public_key, ec.EllipticCurvePublicKey)
+            or public_key.curve.name != "secp384r1"
+        ):
+            raise JobError("校验 ZeroSSL 证书", "CertificateCurveMismatch")
+        if public_key != key.public_key():
+            raise JobError("校验 ZeroSSL 证书", "CertificateKeyMismatch")
+        if (
+            not certificate.not_valid_before_utc
+            <= datetime.now(UTC)
+            < certificate.not_valid_after_utc
+        ):
+            raise JobError("校验 ZeroSSL 证书", "CertificateOutsideValidity")
+        return IssuedCertificate(
+            f"{leaf_pem}\n{chain_pem}\n",
+            certificate.not_valid_before_utc,
+            certificate.not_valid_after_utc,
+        )

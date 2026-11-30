@@ -1,0 +1,65 @@
+# TEOCertManager
+
+一次性 Python Job。根据 MySQL 域名配置向 ZeroSSL 申请 ECC P-384 证书，通过 DNSPod 验证，上传到腾讯云 SSL，部署至 EdgeOne，并清理数据库记录的过期证书。
+
+## 初始化 MySQL
+
+在准备好的 MySQL 8 数据库中由运维执行 `support-files/sql/0001_init.sql`。后续按文件编号依次执行。Job 的数据库账号需要读写这些表的权限。
+
+通过运维渠道填入 `job_settings` 的唯一一行，并添加已接入 EdgeOne 的域名。下列占位值由运维替换，正式凭据通过参数化操作录入。
+
+```sql
+INSERT INTO job_settings (id, tencent_secret_id, tencent_secret_key, zerossl_api_key)
+VALUES (1, '<腾讯云 SecretId>', '<腾讯云 SecretKey>', '<ZeroSSL API Key>');
+
+INSERT INTO domains (zone_id, domain, dns_zone)
+VALUES ('<TEO Zone ID>', 'www.example.com', 'example.com');
+```
+
+`tencent_session_token` 可用于临时凭据。`certificate_curve` 默认是 `secp384r1`。`certificate_validity_days` 默认是 `90`，`200` 和旧参数 `365` 选择 ZeroSSL 年度档位。签发的实际有效期取自证书。HTTP 超时和轮询时长可在 `job_settings` 中修改。
+
+腾讯云账号需要 DNSPod 的 `DescribeRecordList`、`DescribeRecord`、`CreateRecord`、`DeleteRecord`，SSL 的 `UploadCertificate`、`DescribeCertificate`、`DeleteCertificate`，以及 EdgeOne 的 `DescribeAccelerationDomains`、`ModifyHostsCertificate` 权限。仓库中的 Job 每个域名管理一张 TEO 服务端证书，绑定时向 TEO 提交该证书 ID。
+
+`domains.current_cert_id` 默认为 `NULL`。如要纳入已存在的证书，先把它的 ID 和 UTC 起止时间录入 `certificates`，再更新域名引用。数据库中的过期证书均会直接提交腾讯云删除。数据库及其备份应限制访问，因为其中保存云端凭据以及尚未上传的证书私钥。
+
+## 运行
+
+| 环境变量 | 用途 |
+| --- | --- |
+| `DB_HOST` | MySQL 主机名 |
+| `DB_PORT` | MySQL 端口，默认 `3306` |
+| `DB_NAME` | 数据库名 |
+| `DB_USER` | 运行账号 |
+| `DB_PASSWORD` | 运行账号密码 |
+| `DB_SSL_CA` | 可选的 MySQL CA PEM 文件路径，配置后校验服务器证书和主机名 |
+| `TZ` | 容器时区，可选，例如 `Asia/Shanghai` |
+
+```sh
+mise exec -- python -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python main.py
+```
+
+也可以使用镜像，由外部调度器定时启动。下例将已注入执行环境的数据库连接参数传给容器。
+
+```sh
+docker build --platform linux/amd64 -t teocertmanager:local .
+docker run --rm --platform linux/amd64 \
+  -e DB_HOST -e DB_PORT -e DB_NAME -e DB_USER -e DB_PASSWORD \
+  -e TZ=Asia/Shanghai teocertmanager:local
+```
+
+Job 一轮完成后退出。等待签发或部署时保存进度，外部调度器再次启动后继续。退出码 `0` 表示本轮处理成功、已保存等待状态或已有 Job 在运行。退出码 `1` 表示至少一项操作失败。
+
+日志逐行写入 stdout，时间遵循容器时区，例如 `2026-11-30T09:15:12+08:00 INFO 证书管理任务开始`。重要操作用 `INFO`，失败用 `ERROR`。
+
+推送合法的 Git Tag 后，GitHub Actions 会发布 `ghcr.io/ovinc-cn/teocertmanager:<Git Tag>`，架构为 `linux/amd64`。例如 Git Tag `v1.2.3` 对应同名的唯一镜像标签。
+
+## Python 代码格式
+
+Ruff 版本由 `mise.toml` 固定，格式和 lint 规则集中在 `pyproject.toml`。格式采用 Black 兼容风格，行宽为 88 字符。分支推送和 Pull Request 会运行 lint 和格式检查。
+
+```sh
+mise run format  # 自动修复并格式化
+mise run lint    # 检查 lint 和格式
+```

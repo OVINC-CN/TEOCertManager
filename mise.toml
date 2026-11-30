@@ -1,2 +1,11 @@
 [tools]
 python = "3.14.9"
+ruff = "0.17.1"
+
+[tasks.format]
+description = "自动修复 Python lint 问题并格式化代码"
+run = ["ruff check --fix-only .", "ruff format .", "ruff check ."]
+
+[tasks.lint]
+description = "检查 Python lint 和代码格式"
+run = ["ruff check .", "ruff format --check ."]

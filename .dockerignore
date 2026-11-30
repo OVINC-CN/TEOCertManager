@@ -1,0 +1,6 @@
+**
+!requirements.txt
+!main.py
+!teocertmanager/
+!teocertmanager/*.py
+**/__pycache__/

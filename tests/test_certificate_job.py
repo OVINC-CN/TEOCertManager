@@ -1,0 +1,264 @@
+"""验证证书生命周期、外部请求和日志格式的关键边界。"""
+
+import io
+import logging
+import os
+import time
+import unittest
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+
+import main
+from teocertmanager.database import Database
+from teocertmanager.job import CertificateJob
+from teocertmanager.models import Certificate, Domain, JobError, Order, Settings
+from teocertmanager.tencent import TencentCloud
+from teocertmanager.zerossl import IssuedCertificate, ZeroSSL, create_csr
+
+DOMAIN = Domain(1, "zone-test", "www.example.com", "example.com", None)
+SETTINGS = Settings(
+    "test-ak", "test-sk", None, "test-key", "secp384r1", 90, 15, 1, 2, 2
+)
+NOW = datetime.now(UTC)
+CERTIFICATE = Certificate(
+    "cert-test", NOW - timedelta(minutes=1), NOW + timedelta(days=90)
+)
+
+
+class CertificateJobTest(unittest.TestCase):
+    """在模拟云服务上检查任务决策和失败恢复。"""
+
+    def setUp(self):
+        """为每个用例创建独立的客户端和任务。"""
+        self.database = Mock(spec=Database)
+        self.cloud = Mock(spec=TencentCloud)
+        self.zerossl = Mock(spec=ZeroSSL)
+        self.job = CertificateJob(self.database, SETTINGS, self.zerossl, self.cloud)
+        self.database.order.return_value = None
+        self.database.certificate.return_value = CERTIFICATE
+
+    def test_renewal_boundary(self):
+        """恰好三分之一时跳过，越过边界后续签。"""
+        certificate = Certificate(
+            "cert-boundary", NOW - timedelta(days=60), NOW + timedelta(days=30)
+        )
+        self.assertFalse(certificate.needs_renewal(NOW))
+        self.assertTrue(certificate.needs_renewal(NOW + timedelta(microseconds=1)))
+
+    def test_rebind_current_certificate(self):
+        """当 TEO 未部署当前证书时优先重绑已有 ID。"""
+        domain = replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
+        self.cloud.host_certificate_status.side_effect = [None, "deployed"]
+        self.cloud.bind_certificate.return_value = "request-bind"
+
+        self.assertTrue(self.job.process_domain(domain))
+        self.cloud.bind_certificate.assert_called_once_with(domain, CERTIFICATE.cert_id)
+        self.zerossl.create.assert_not_called()
+
+    def test_resume_existing_order_when_dns_is_pending(self):
+        """DNS 尚未生效时保留签发订单，下一次直接查询已有订单。"""
+        self.database.order.return_value = Order(
+            DOMAIN.id,
+            "attempt",
+            DOMAIN.dns_zone,
+            200,
+            b"private",
+            b"csr",
+            "zero-id",
+            "_test.www.example.com",
+            "target.sectigo.com",
+            12,
+        )
+        self.zerossl.get.return_value = {"status": "draft"}
+        self.zerossl.verify.return_value = None
+        self.cloud.ensure_challenge.return_value = (12, "")
+
+        with patch.object(self.job, "_next_poll", return_value=False):
+            self.assertFalse(self.job.process_domain(DOMAIN))
+        self.zerossl.get.assert_called_once_with("zero-id")
+        self.zerossl.create.assert_not_called()
+        self.database.remove_order.assert_not_called()
+
+    def test_restart_after_upload_and_failed_binding(self):
+        """绑定失败后下一次使用已上传证书并在部署成功时更新当前引用。"""
+        self.database.start_order.side_effect = lambda domain, days, key, csr: Order(
+            domain.id,
+            "attempt",
+            domain.dns_zone,
+            days,
+            key,
+            csr,
+        )
+        self.database.save_upload.side_effect = lambda order, certificate: replace(
+            order,
+            uploaded_cert_id=certificate.cert_id,
+            private_key_pem=None,
+            csr_pem=None,
+        )
+        self.zerossl.create.return_value = {"id": "zero-id", "status": "draft"}
+        self.zerossl.challenge.return_value = (
+            "_test.www.example.com",
+            "target.sectigo.com",
+        )
+        self.zerossl.verify.return_value = {"status": "issued"}
+        self.zerossl.download.return_value = IssuedCertificate(
+            "fullchain", CERTIFICATE.not_before, CERTIFICATE.not_after
+        )
+        self.cloud.ensure_challenge.return_value = (12, "request-create")
+        self.cloud.remove_challenge.return_value = ["request-delete"]
+        self.cloud.upload_certificate.return_value = (
+            CERTIFICATE.cert_id,
+            "request-upload",
+        )
+        self.cloud.host_certificate_status.side_effect = [None, "deployed"]
+        self.cloud.bind_certificate.side_effect = JobError(
+            "ModifyHostsCertificate", "TemporaryFailure", "request-bind"
+        )
+
+        with self.assertRaisesRegex(JobError, "cert_id=cert-test"):
+            self.job.process_domain(DOMAIN)
+        self.database.set_current.assert_not_called()
+        self.database.order.return_value = self.database.save_order.call_args.args[0]
+        self.assertIsNone(self.database.order.return_value.private_key_pem)
+
+        self.assertTrue(self.job.process_domain(DOMAIN))
+        self.zerossl.create.assert_called_once()
+        self.cloud.upload_certificate.assert_called_once()
+        self.cloud.remove_challenge.assert_called_once()
+        self.database.set_current.assert_called_once_with(DOMAIN, CERTIFICATE.cert_id)
+
+    def test_cleanup_continues_after_failures(self):
+        """域名失败和单个过期证书删除失败都不会跳过后续清理。"""
+        self.database.domains.return_value = [replace(DOMAIN, domain="invalid-domain")]
+        self.database.expired_certificate_ids.return_value = [
+            "expired-failed",
+            "expired-delete",
+            "expired-gone",
+        ]
+        self.cloud.delete_certificate.side_effect = [
+            JobError("DeleteCertificate", "Failure"),
+            (True, ""),
+            (False, ""),
+        ]
+
+        with self.assertLogs("teocertmanager.job", level="ERROR") as logs:
+            self.assertEqual(self.job.run(), 1)
+        self.assertEqual(len(logs.output), 2)
+        self.assertEqual(
+            [call.args[0] for call in self.database.mark_deleted.call_args_list],
+            ["expired-delete", "expired-gone"],
+        )
+
+
+class ClientAndLogTest(unittest.TestCase):
+    """检查生成材料、云端请求参数及日志脱敏。"""
+
+    def test_p384_csr_and_leaf_certificate(self):
+        """用真实签名材料检查 CSR 和下载证书的 P-384 公钥。"""
+        key_pem, csr_pem = create_csr(DOMAIN.domain, "secp384r1")
+        csr = x509.load_pem_x509_csr(csr_pem)
+        self.assertEqual(csr.public_key().curve.name, "secp384r1")
+        self.assertEqual(csr.signature_hash_algorithm.name, "sha384")
+        self.assertTrue(csr.is_signature_valid)
+        key = serialization.load_pem_private_key(key_pem, password=None)
+        certificate = (
+            x509.CertificateBuilder()
+            .subject_name(csr.subject)
+            .issuer_name(csr.subject)
+            .public_key(csr.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(CERTIFICATE.not_before)
+            .not_valid_after(CERTIFICATE.not_after)
+            .add_extension(csr.extensions[0].value, critical=False)
+            .sign(key, hashes.SHA384())
+        )
+        pem = certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
+        zerossl = ZeroSSL(SETTINGS, Mock())
+        with patch.object(
+            zerossl,
+            "_request",
+            return_value={"certificate.crt": pem, "ca_bundle.crt": pem},
+        ):
+            self.assertEqual(
+                zerossl.download("zero-id", DOMAIN.domain, key_pem).fullchain, pem + pem
+            )
+            with self.assertRaisesRegex(JobError, "CertificateDomainMismatch"):
+                zerossl.download("zero-id", "other.example.com", key_pem)
+
+    def test_does_not_delete_preexisting_dns_record(self):
+        """验证借用的 DNS 记录在签发后保留。"""
+        cloud = TencentCloud(SETTINGS)
+        cloud.dns = Mock()
+        cloud.dns.DescribeRecordList.return_value = SimpleNamespace(
+            RecordList=[
+                SimpleNamespace(
+                    Name="_test.www",
+                    Type="CNAME",
+                    Status="ENABLE",
+                    LineId="0",
+                    Value="target.sectigo.com.",
+                    Remark="运维配置",
+                    RecordId=72,
+                )
+            ]
+        )
+        order = Order(
+            DOMAIN.id,
+            "attempt",
+            DOMAIN.dns_zone,
+            90,
+            dns_name="_test.www.example.com",
+            dns_target="target.sectigo.com",
+        )
+        self.assertEqual(cloud.ensure_challenge(order), (None, ""))
+        self.assertEqual(cloud.remove_challenge(order), [])
+        cloud.dns.CreateRecord.assert_not_called()
+        cloud.dns.DeleteRecord.assert_not_called()
+
+    def test_delete_without_checking_resources(self):
+        """检查证书清理调用关闭关联资源检查。"""
+        cloud = TencentCloud(SETTINGS)
+        cloud.ssl = Mock()
+        cloud.ssl.DeleteCertificate.return_value = SimpleNamespace(
+            DeleteResult=True, RequestId="request-delete"
+        )
+        self.assertEqual(
+            cloud.delete_certificate(CERTIFICATE.cert_id), (True, "request-delete")
+        )
+        request = cloud.ssl.DeleteCertificate.call_args.args[0]
+        self.assertEqual(request.CertificateId, CERTIFICATE.cert_id)
+        self.assertIs(request.IsCheckResource, False)
+
+    def test_single_line_formatter_and_redacted_failure(self):
+        """验证容器时区、INFO/ERROR 格式及原始错误不泄漏。"""
+        formatter = main.SingleLineFormatter("%(asctime)s %(levelname)s %(message)s")
+        record = logging.LogRecord(
+            "test", logging.INFO, __file__, 1, "第一行\n第二行", (), None
+        )
+        try:
+            for zone, offset in (("Asia/Shanghai", "+08:00"), ("UTC", "+00:00")):
+                with patch.dict(os.environ, {"TZ": zone}):
+                    time.tzset()
+                    self.assertTrue(
+                        formatter.format(record).endswith(
+                            f"{offset} INFO 第一行\\n第二行"
+                        )
+                    )
+        finally:
+            time.tzset()
+
+        output = io.StringIO()
+        with patch.object(main.sys, "stdout", output):
+            with patch.object(
+                main, "connect", side_effect=RuntimeError("hidden-secret\nsecond line")
+            ):
+                self.assertEqual(main.main(), 1)
+        logs = output.getvalue().splitlines()
+        self.assertEqual(len(logs), 3)
+        self.assertIn(" ERROR ", logs[1])
+        self.assertNotIn("hidden-secret", output.getvalue())

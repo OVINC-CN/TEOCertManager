@@ -1,0 +1,7 @@
+cryptography==50.0.2
+PyMySQL==1.2.4
+requests==2.34.2
+tencentcloud-sdk-python-common==3.1.217
+tencentcloud-sdk-python-dnspod==3.1.216
+tencentcloud-sdk-python-ssl==3.1.200
+tencentcloud-sdk-python-teo==3.1.217
