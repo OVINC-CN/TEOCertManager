@@ -30,7 +30,7 @@ def error_details(error: Exception, stage: str) -> str:
     code = type(error).__name__
     if isinstance(error, MySQLError) and error.args and isinstance(error.args[0], int):
         code = f"MySQL{error.args[0]}"
-    return f"{stage}（{code}）{error}"
+    return f"{stage}（{code}）"
 
 
 class CertificateJob:

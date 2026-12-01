@@ -53,7 +53,7 @@ docker run --rm --platform linux/amd64 \
 
 Job 在每轮处理各域名前，按站点 ID 和域名查询 EdgeOne。域名不存在时记录 INFO 日志并跳过，计入汇总的 `skipped`。查询出错时按域名处理失败记录。ZeroSSL 签发超过本轮等待时间时保存进度。EdgeOne 绑定接口返回成功后，Job 当轮更新 `domains.current_cert_id`，后续按数据库记录判断是否续签。退出码 `0` 表示本轮无操作失败或已有 Job 在运行。退出码 `1` 表示至少一项操作失败。
 
-日志以逐行 JSON 写入 stdout，`time` 使用容器时区。任务进度使用 `INFO`，任务失败使用 `ERROR`。域名、Zone ID 和证书 ID 等业务维度作为独立字段输出。计数、任务汇总、错误详情和 API 响应体写入 `msg`，API 的 HTTP 状态码写入 `status_code`。
+日志以逐行 JSON 写入 stdout，`time` 使用容器时区。任务进度使用 `INFO`，任务失败使用 `ERROR`。域名、Zone ID 和证书 ID 等业务维度作为独立字段输出。计数、任务汇总、错误摘要和 API 响应体写入 `msg`，API 的 HTTP 状态码写入 `status_code`。错误摘要包含失败阶段、错误码或异常类型，以及可用的请求 ID 和证书 ID。
 
 推送合法的 Git Tag 后，GitHub Actions 会发布 `ghcr.io/ovinc-cn/teocertmanager:<Git Tag>`，架构为 `linux/amd64`。例如 Git Tag `v1.2.3` 对应同名的唯一镜像标签。
 
