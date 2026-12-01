@@ -32,8 +32,8 @@ SETTINGS = Settings(
     15,
     1,
     2,
-    2,
-    renewal_threshold=Decimal("0.333333333333333333"),
+    renewal_threshold_min=Decimal("0.30"),
+    renewal_threshold_max=Decimal("0.50"),
 )
 NOW = datetime.now(UTC)
 CERTIFICATE = Certificate(
@@ -54,15 +54,15 @@ class CertificateJobTest(unittest.TestCase):
         self.database.certificate.return_value = CERTIFICATE
 
     def test_renewal_boundary(self):
-        """剩余时间恰好在三分之一或 30% 的边界时跳过续签。"""
+        """剩余时间恰好在 50% 或 30% 的边界时跳过续签。"""
         for threshold, remaining_days in (
-            (SETTINGS.renewal_threshold, 30),
-            (Decimal("0.3"), 27),
+            (SETTINGS.renewal_threshold_max, 50),
+            (SETTINGS.renewal_threshold_min, 30),
         ):
             with self.subTest(threshold=threshold):
                 expires = NOW + timedelta(days=remaining_days)
                 certificate = Certificate(
-                    "cert-boundary", expires - timedelta(days=90), expires
+                    "cert-boundary", expires - timedelta(days=100), expires
                 )
                 self.assertFalse(certificate.needs_renewal(NOW, threshold))
                 self.assertTrue(
@@ -71,34 +71,53 @@ class CertificateJobTest(unittest.TestCase):
                     )
                 )
 
-    def test_renewal_uses_configured_threshold(self):
-        """剩余 32% 时，阈值为 0.3 则跳过，恢复默认阈值则续签。"""
+    def test_renewal_uses_certificate_threshold(self):
+        """有效期相同的证书按各自阈值续签。"""
         domain = replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
-        self.database.certificate.return_value = replace(
+        certificate = replace(
             CERTIFICATE,
-            not_before=NOW - timedelta(days=68),
-            not_after=NOW + timedelta(days=32),
+            not_before=NOW - timedelta(days=60),
+            not_after=NOW + timedelta(days=40),
         )
-        self.cloud.host_certificate_status.return_value = "deployed"
+        self.database.certificate.return_value = certificate
 
-        self.job.settings = replace(SETTINGS, renewal_threshold=Decimal("0.3"))
-        self.assertTrue(self.job.process_domain(domain))
-        self.database.start_order.assert_not_called()
+        with patch("teocertmanager.job.randint", side_effect=[35, 45]):
+            self.assertTrue(self.job.process_domain(domain))
+            self.database.start_order.assert_not_called()
 
-        self.job.settings = SETTINGS
-        with patch.object(self.job, "_process_order", return_value=False):
-            self.assertFalse(self.job.process_domain(domain))
+            second = replace(certificate, cert_id="cert-second")
+            self.database.certificate.return_value = second
+            with patch.object(self.job, "_process_order", return_value=False):
+                self.assertFalse(
+                    self.job.process_domain(
+                        replace(domain, current_cert_id=second.cert_id)
+                    )
+                )
         self.database.start_order.assert_called_once()
 
-    def test_rebind_current_certificate(self):
-        """当 TEO 未部署当前证书时优先重绑已有 ID。"""
+    def test_renewal_threshold_is_drawn_once_per_certificate_per_run(self):
+        """同轮共用证书的域名使用相同阈值，下轮重新抽取。"""
         domain = replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
-        self.cloud.host_certificate_status.side_effect = [None, "deployed"]
-        self.cloud.bind_certificate.return_value = "request-bind"
+        self.database.domains.return_value = [
+            domain,
+            replace(domain, id=2, domain="other.example.com"),
+        ]
+        self.database.expired_certificate_ids.return_value = []
+
+        with patch("teocertmanager.job.randint", side_effect=[30, 50]) as draw:
+            self.assertEqual(self.job.run(), 0)
+            draw.assert_called_once_with(30, 50)
+            self.assertEqual(self.job.run(), 0)
+        self.assertEqual(draw.call_count, 2)
+        self.database.start_order.assert_not_called()
+
+    def test_current_certificate_uses_local_record(self):
+        """有效期充足的当前证书只按数据库记录判断。"""
+        domain = replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
 
         self.assertTrue(self.job.process_domain(domain))
-        self.cloud.bind_certificate.assert_called_once_with(domain, CERTIFICATE.cert_id)
-        self.zerossl.create.assert_not_called()
+        self.assertEqual(self.cloud.mock_calls, [])
+        self.database.start_order.assert_not_called()
 
     def test_resume_existing_order_when_dns_is_pending(self):
         """DNS 尚未生效时保留签发订单，下一次直接查询已有订单。"""
@@ -125,7 +144,7 @@ class CertificateJobTest(unittest.TestCase):
         self.database.remove_order.assert_not_called()
 
     def test_restart_after_upload_and_failed_binding(self):
-        """绑定失败后下一次使用已上传证书并在部署成功时更新当前引用。"""
+        """绑定失败后复用已上传证书，提交成功即更新当前引用。"""
         self.database.start_order.side_effect = lambda domain, days, key, csr: Order(
             domain.id,
             "attempt",
@@ -155,7 +174,6 @@ class CertificateJobTest(unittest.TestCase):
             CERTIFICATE.cert_id,
             "request-upload",
         )
-        self.cloud.host_certificate_status.side_effect = [None, "deployed"]
         self.cloud.bind_certificate.side_effect = JobError(
             "ModifyHostsCertificate", "TemporaryFailure", "request-bind"
         )
@@ -163,14 +181,50 @@ class CertificateJobTest(unittest.TestCase):
         with self.assertRaisesRegex(JobError, "cert_id=cert-test"):
             self.job.process_domain(DOMAIN)
         self.database.set_current.assert_not_called()
+        self.database.remove_order.assert_not_called()
         self.database.order.return_value = self.database.save_order.call_args.args[0]
         self.assertIsNone(self.database.order.return_value.private_key_pem)
+        self.cloud.bind_certificate.side_effect = None
+        self.cloud.bind_certificate.return_value = "request-retry"
 
-        self.assertTrue(self.job.process_domain(DOMAIN))
+        with patch.object(self.job, "_next_poll") as poll:
+            self.assertTrue(self.job.process_domain(DOMAIN))
+        poll.assert_not_called()
+        self.assertEqual(self.cloud.bind_certificate.call_count, 2)
         self.zerossl.create.assert_called_once()
         self.cloud.upload_certificate.assert_called_once()
         self.cloud.remove_challenge.assert_called_once()
         self.database.set_current.assert_called_once_with(DOMAIN, CERTIFICATE.cert_id)
+        self.database.remove_order.assert_called_once()
+
+    def test_retry_dns_cleanup_after_successful_binding(self):
+        """绑定受理后保留清理进度，重试时复用已保存的当前证书。"""
+        self.database.order.return_value = Order(
+            DOMAIN.id,
+            "attempt",
+            DOMAIN.dns_zone,
+            90,
+            dns_name="_test.www.example.com",
+            dns_target="target.sectigo.com",
+            dns_record_id=12,
+            uploaded_cert_id=CERTIFICATE.cert_id,
+        )
+        self.cloud.remove_challenge.side_effect = [
+            JobError("DeleteRecord", "TemporaryFailure"),
+            ["request-delete"],
+        ]
+        self.cloud.bind_certificate.return_value = "request-bind"
+
+        with self.assertRaisesRegex(JobError, "stage=DeleteRecord"):
+            self.job.process_domain(DOMAIN)
+        self.database.set_current.assert_called_once_with(DOMAIN, CERTIFICATE.cert_id)
+        self.database.remove_order.assert_not_called()
+
+        domain = replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
+        self.assertTrue(self.job.process_domain(domain))
+        self.cloud.bind_certificate.assert_called_once_with(DOMAIN, CERTIFICATE.cert_id)
+        self.database.set_current.assert_called_once()
+        self.database.remove_order.assert_called_once()
 
     def test_cleanup_continues_after_failures(self):
         """域名失败和单个过期证书删除失败都不会跳过后续清理。"""

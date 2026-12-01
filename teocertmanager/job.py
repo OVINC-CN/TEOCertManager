@@ -5,6 +5,8 @@ import re
 import time
 from dataclasses import replace
 from datetime import UTC, datetime
+from decimal import Decimal
+from random import randint
 
 from pymysql import MySQLError
 
@@ -14,8 +16,6 @@ from .tencent import TencentCloud
 from .zerossl import ZeroSSL, create_csr, normalize_dns
 
 LOG = logging.getLogger(__name__)
-DEPLOYING_STATUSES = {"processing", "applying"}
-FAILED_DEPLOYMENT_STATUSES = {"failed", "issued"}
 
 
 def error_details(error: Exception, stage: str) -> str:
@@ -42,9 +42,11 @@ class CertificateJob:
         self.settings = settings
         self.zerossl = zerossl
         self.cloud = cloud
+        self._renewal_thresholds: dict[str, Decimal] = {}
 
     def run(self) -> int:
         """执行全部域名和证书清理，返回一次运行的退出码。"""
+        self._renewal_thresholds.clear()
         domains = self.database.domains()
         LOG.info("已读取域名配置 count=%d", len(domains))
         complete = pending = domain_errors = deleted = cleanup_errors = 0
@@ -104,7 +106,7 @@ class CertificateJob:
         return int(bool(domain_errors or cleanup_errors))
 
     def process_domain(self, domain: Domain) -> bool:
-        """恢复进行中的订单，或根据当前证书的部署和有效期决定下一步。"""
+        """恢复进行中的订单，或根据当前证书的有效期决定是否续签。"""
         domain = replace(
             domain,
             domain=normalize_dns(domain.domain),
@@ -134,42 +136,19 @@ class CertificateJob:
 
         reason = "当前证书为空"
         if domain.current_cert_id is not None:
-            threshold = self.settings.renewal_threshold
             certificate = self.database.certificate(domain.current_cert_id)
+            now = datetime.now(UTC)
             if certificate.deleted_at is not None:
                 reason = "当前证书已删除"
+            elif certificate.not_after <= now:
+                reason = "当前证书已过期"
             else:
-                status = self.cloud.host_certificate_status(domain, certificate.cert_id)
-                if status != "deployed":
-                    LOG.info(
-                        "TEO 尚未部署当前证书 domain=%s cert_id=%s status=%s",
-                        domain.domain,
-                        certificate.cert_id,
-                        status or "-",
-                    )
-                    try:
-                        return self._ensure_binding(domain, certificate.cert_id, status)
-                    except JobError as exc:
-                        if exc.code == "CertificateNotFound":
-                            self.database.mark_deleted(certificate.cert_id)
-                            reason = "当前证书已不存在"
-                        elif certificate.not_after <= datetime.now(UTC):
-                            reason = "当前证书已过期且重绑失败"
-                        else:
-                            raise
-                        LOG.error(
-                            "重绑当前证书失败，转为补发 "
-                            "domain=%s zone_id=%s cert_id=%s %s",
-                            domain.domain,
-                            domain.zone_id,
-                            certificate.cert_id,
-                            exc,
-                        )
-                elif certificate.needs_renewal(datetime.now(UTC), threshold):
+                threshold = self._renewal_threshold(certificate.cert_id)
+                if certificate.needs_renewal(now, threshold):
                     reason = f"剩余有效期比例低于 {threshold.normalize():f}"
                 else:
                     LOG.info(
-                        "当前证书已部署且无需续签 domain=%s cert_id=%s",
+                        "当前证书无需续签 domain=%s cert_id=%s",
                         domain.domain,
                         certificate.cert_id,
                     )
@@ -188,8 +167,18 @@ class CertificateJob:
         )
         return self._process_order(domain, order)
 
+    def _renewal_threshold(self, cert_id: str) -> Decimal:
+        """同一轮中每张证书只按百分之一的步长抽取一次阈值。"""
+        threshold = self._renewal_thresholds.get(cert_id)
+        if threshold is None:
+            minimum = int(self.settings.renewal_threshold_min * 100)
+            maximum = int(self.settings.renewal_threshold_max * 100)
+            threshold = Decimal(randint(minimum, maximum)) / 100
+            self._renewal_thresholds[cert_id] = threshold
+        return threshold
+
     def _process_order(self, domain: Domain, order: Order) -> bool:
-        """先完成上传，再清理验证记录并部署腾讯云证书。"""
+        """完成上传和验证记录清理，EdgeOne 受理绑定后保存结果。"""
         if order.uploaded_cert_id is None:
             uploaded = self._issue_and_upload(domain, order)
             if uploaded is None:
@@ -220,8 +209,9 @@ class CertificateJob:
             )
 
         try:
-            status = self.cloud.host_certificate_status(domain, cert_id)
-            deployed = self._ensure_binding(domain, cert_id, status)
+            if domain.current_cert_id != cert_id:
+                self._bind_certificate(domain, cert_id)
+                self.database.set_current(domain, cert_id)
         except JobError as exc:
             if exc.code == "CertificateNotFound":
                 self.database.mark_deleted(cert_id)
@@ -239,8 +229,6 @@ class CertificateJob:
                 exc.stage, exc.code, exc.request_id, cert_id=cert_id
             ) from None
 
-        if deployed:
-            self.database.set_current(domain, cert_id)
         if cleanup_error is not None:
             raise JobError(
                 cleanup_error.stage,
@@ -248,9 +236,8 @@ class CertificateJob:
                 cleanup_error.request_id,
                 cert_id=cert_id,
             )
-        if deployed:
-            self.database.remove_order(order)
-        return deployed
+        self.database.remove_order(order)
+        return True
 
     def _issue_and_upload(self, domain: Domain, order: Order) -> Order | None:
         """取得 ZeroSSL 签发结果，校验证书并持久化上传结果。"""
@@ -393,60 +380,27 @@ class CertificateJob:
         )
         return order
 
-    def _ensure_binding(self, domain: Domain, cert_id: str, status: str | None) -> bool:
-        """按需提交绑定并等待 EdgeOne 确认已部署。"""
-        if status == "deployed":
-            LOG.info(
-                "TEO 证书已部署 domain=%s zone_id=%s cert_id=%s",
-                domain.domain,
-                domain.zone_id,
-                cert_id,
-            )
-            return True
-
-        if status not in DEPLOYING_STATUSES:
-            self.database.check_connection()
-            try:
-                request_id = self.cloud.bind_certificate(domain, cert_id)
-            except JobError as exc:
-                if (
-                    exc.code == "ResourceUnavailable.CertNotFound"
-                    and not self.cloud.certificate_exists(cert_id)
-                ):
-                    raise JobError(
-                        "ModifyHostsCertificate", "CertificateNotFound", exc.request_id
-                    ) from None
-                raise
-            LOG.info(
-                "TEO 绑定已提交 domain=%s zone_id=%s cert_id=%s request_id=%s",
-                domain.domain,
-                domain.zone_id,
-                cert_id,
-                request_id or "-",
-            )
-
-        deadline = time.monotonic() + self.settings.deployment_wait_seconds
-        while True:
-            status = self.cloud.host_certificate_status(domain, cert_id)
-            if status == "deployed":
-                LOG.info(
-                    "TEO 证书已部署 domain=%s zone_id=%s cert_id=%s",
-                    domain.domain,
-                    domain.zone_id,
-                    cert_id,
-                )
-                return True
-            if not self._next_poll(deadline):
-                break
-        if status in FAILED_DEPLOYMENT_STATUSES:
-            raise JobError("确认 TEO 证书部署", f"Deployment.{status}")
+    def _bind_certificate(self, domain: Domain, cert_id: str) -> None:
+        """提交 EdgeOne 绑定，以接口成功响应作为完成依据。"""
+        self.database.check_connection()
+        try:
+            request_id = self.cloud.bind_certificate(domain, cert_id)
+        except JobError as exc:
+            if (
+                exc.code == "ResourceUnavailable.CertNotFound"
+                and not self.cloud.certificate_exists(cert_id)
+            ):
+                raise JobError(
+                    "ModifyHostsCertificate", "CertificateNotFound", exc.request_id
+                ) from None
+            raise
         LOG.info(
-            "等待 TEO 部署，将在下次运行继续 domain=%s zone_id=%s cert_id=%s",
+            "TEO 绑定已提交 domain=%s zone_id=%s cert_id=%s request_id=%s",
             domain.domain,
             domain.zone_id,
             cert_id,
+            request_id or "-",
         )
-        return False
 
     def _next_poll(self, deadline: float) -> bool:
         """等待到下次轮询或截止时间，以单调时钟限制等待。"""

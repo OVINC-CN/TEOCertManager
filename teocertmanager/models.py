@@ -43,8 +43,8 @@ class Settings:
     http_timeout_seconds: int
     poll_interval_seconds: int
     issuance_wait_seconds: int
-    deployment_wait_seconds: int
-    renewal_threshold: Decimal
+    renewal_threshold_min: Decimal
+    renewal_threshold_max: Decimal
 
 
 @dataclass(frozen=True)

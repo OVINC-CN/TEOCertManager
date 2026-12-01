@@ -113,8 +113,8 @@ class Database:
             or settings.certificate_validity_days not in (90, 200, 365)
         ):
             raise JobError("读取任务配置", "InvalidCertificateSettings")
-        if not 0 < settings.renewal_threshold < 1:
-            raise JobError("读取任务配置", "InvalidRenewalThreshold")
+        if not 0 < settings.renewal_threshold_min < settings.renewal_threshold_max < 1:
+            raise JobError("读取任务配置", "InvalidRenewalThresholdRange")
         return settings
 
     def domains(self) -> list[Domain]:
@@ -216,7 +216,7 @@ class Database:
         )
 
     def set_current(self, domain: Domain, cert_id: str) -> None:
-        """确认 TEO 部署后记录域名当前使用的证书。"""
+        """EdgeOne 受理绑定后更新域名的当前证书。"""
         with self.connection.cursor() as cursor:
             cursor.execute(
                 "UPDATE domains SET current_cert_id = %s WHERE id = %s",

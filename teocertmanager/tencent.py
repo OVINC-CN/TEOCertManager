@@ -214,43 +214,6 @@ class TencentCloud:
             raise JobError("DeleteCertificate", "DeleteResultFalse", response.RequestId)
         return True, response.RequestId
 
-    def host_certificate_status(self, domain: Domain, cert_id: str) -> str | None:
-        """获取指定加速域名上指定证书的部署状态。"""
-        request = teo.DescribeAccelerationDomainsRequest()
-        request.ZoneId = domain.zone_id
-        domain_filter = teo.AdvancedFilter()
-        domain_filter.Name = "domain-name"
-        domain_filter.Values = [domain.domain]
-        domain_filter.Fuzzy = False
-        request.Filters = [domain_filter]
-        response = _call(self.teo.DescribeAccelerationDomains, request)
-        for host in response.AccelerationDomains or []:
-            if normalize_dns(host.DomainName) == domain.domain:
-                server_certificates = (
-                    host.Certificate.List if host.Certificate else None
-                )
-                for certificate in server_certificates or []:
-                    if certificate.CertId == cert_id:
-                        status = certificate.Status
-                        if status not in (
-                            None,
-                            "deployed",
-                            "processing",
-                            "applying",
-                            "failed",
-                            "issued",
-                        ):
-                            raise JobError(
-                                "DescribeAccelerationDomains",
-                                "UnexpectedDeploymentStatus",
-                                response.RequestId,
-                            )
-                        return status
-                return None
-        raise JobError(
-            "DescribeAccelerationDomains", "HostNotFound", response.RequestId
-        )
-
     def bind_certificate(self, domain: Domain, cert_id: str) -> str:
         """将腾讯云托管证书设置为单个 EdgeOne 域名的服务端证书。"""
         request = teo.ModifyHostsCertificateRequest()
