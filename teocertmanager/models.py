@@ -7,7 +7,7 @@ from decimal import Decimal
 
 
 class JobError(Exception):
-    """仅携带操作阶段、错误码和请求 ID，避免记录原始响应。"""
+    """携带用于任务处理和日志的错误字段。"""
 
     def __init__(
         self, stage: str, code: str, request_id: str = "", *, cert_id: str = ""
@@ -16,9 +16,11 @@ class JobError(Exception):
         self.stage = stage
         self.code = self._token(code) or "UnknownError"
         self.request_id = self._token(request_id)
-        certificate = self._token(cert_id)
+        self.cert_id = self._token(cert_id)
         details = f"stage={stage} code={self.code} request_id={self.request_id or '-'}"
-        super().__init__(f"{details} cert_id={certificate}" if certificate else details)
+        super().__init__(
+            f"{details} cert_id={self.cert_id}" if self.cert_id else details
+        )
 
     @staticmethod
     def _token(value: str) -> str:

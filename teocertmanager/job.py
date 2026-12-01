@@ -19,12 +19,18 @@ LOG = logging.getLogger(__name__)
 
 
 def error_details(error: Exception, stage: str) -> str:
-    """格式化安全的错误摘要，避免记录原始异常或请求内容。"""
+    """生成可安全写入日志消息的任务错误摘要。"""
     if isinstance(error, JobError):
-        return str(error)
+        details = f"{error.stage}（{error.code}）"
+        if error.request_id:
+            details += f"，请求 ID {error.request_id}"
+        if error.cert_id:
+            details += f"，证书 ID {error.cert_id}"
+        return details
+    code = type(error).__name__
     if isinstance(error, MySQLError) and error.args and isinstance(error.args[0], int):
-        return f"stage={stage} code=MySQL{error.args[0]}"
-    return f"stage={stage} code={type(error).__name__}"
+        code = f"MySQL{error.args[0]}"
+    return f"{stage}（{code}）{error}"
 
 
 class CertificateJob:
@@ -61,12 +67,15 @@ class CertificateJob:
                     pending += 1
             except Exception as exc:
                 domain_errors += 1
+                cert_id = exc.cert_id if isinstance(exc, JobError) else None
                 LOG.error(
-                    "域名处理失败 domain=%s zone_id=%s current_cert_id=%s %s",
-                    domain.domain,
-                    domain.zone_id,
-                    domain.current_cert_id or "-",
+                    "域名处理失败，%s",
                     error_details(exc, "处理域名"),
+                    extra={
+                        "domain": domain.domain,
+                        "zone_id": domain.zone_id,
+                        "cert_id": cert_id or domain.current_cert_id,
+                    },
                 )
 
         expired_ids = self.database.expired_certificate_ids(datetime.now(UTC))
@@ -78,17 +87,15 @@ class CertificateJob:
                 self.database.mark_deleted(cert_id)
                 deleted += 1
                 LOG.info(
-                    "%s cert_id=%s request_id=%s",
                     "过期证书已删除" if was_deleted else "过期证书已不存在",
-                    cert_id,
-                    request_id or "-",
+                    extra={"cert_id": cert_id, "request_id": request_id or None},
                 )
             except Exception as exc:
                 cleanup_errors += 1
                 LOG.error(
-                    "过期证书删除失败 cert_id=%s %s",
-                    cert_id,
+                    "过期证书删除失败，%s",
                     error_details(exc, "清理过期证书"),
+                    extra={"cert_id": cert_id},
                 )
 
         LOG.info(
@@ -124,54 +131,64 @@ class CertificateJob:
 
         if not self.cloud.acceleration_domain_exists(domain):
             LOG.info(
-                "跳过域名，EdgeOne 中不存在 domain=%s zone_id=%s",
-                domain.domain,
-                domain.zone_id,
+                "跳过域名，EdgeOne 中不存在",
+                extra={"domain": domain.domain, "zone_id": domain.zone_id},
             )
             return None
 
         LOG.info(
-            "开始处理域名 domain=%s zone_id=%s current_cert_id=%s",
-            domain.domain,
-            domain.zone_id,
-            domain.current_cert_id or "-",
+            "开始处理域名",
+            extra={
+                "domain": domain.domain,
+                "zone_id": domain.zone_id,
+                "cert_id": domain.current_cert_id,
+            },
         )
         order = self.database.order(domain)
         if order:
             LOG.info(
-                "继续处理证书申请 domain=%s zerossl_id=%s cert_id=%s",
-                domain.domain,
-                order.zerossl_id or "-",
-                order.uploaded_cert_id or "-",
+                "继续处理证书申请",
+                extra={
+                    "domain": domain.domain,
+                    "zerossl_id": order.zerossl_id,
+                    "cert_id": order.uploaded_cert_id,
+                },
             )
             return self._process_order(domain, order)
 
         reason = "当前证书为空"
         if domain.current_cert_id is not None:
             certificate = self.database.certificate(domain.current_cert_id)
+            valid_from = certificate.not_before.isoformat(timespec="seconds")
+            valid_until = certificate.not_after.isoformat(timespec="seconds")
+            validity = f"当前证书有效期为 {valid_from} 至 {valid_until}"
             now = datetime.now(UTC)
             if certificate.deleted_at is not None:
-                reason = "当前证书已删除"
+                deleted_at = certificate.deleted_at.isoformat(timespec="seconds")
+                reason = f"当前证书已于 {deleted_at} 删除"
             elif certificate.not_after <= now:
                 reason = "当前证书已过期"
             else:
                 threshold = self._renewal_threshold(certificate.cert_id)
+                threshold_label = f"{threshold:.0%}"
                 if certificate.needs_renewal(now, threshold):
-                    reason = f"剩余有效期比例低于 {threshold.normalize():f}"
+                    reason = f"剩余有效期比例低于本轮续签阈值 {threshold_label}"
                 else:
                     LOG.info(
-                        "当前证书无需续签 domain=%s cert_id=%s",
-                        domain.domain,
-                        certificate.cert_id,
+                        "当前证书无需续签，剩余有效期比例达到本轮续签阈值 %s。%s",
+                        threshold_label,
+                        validity,
+                        extra={"domain": domain.domain, "cert_id": certificate.cert_id},
                     )
                     return True
+            reason = f"{reason}。{validity}"
 
         LOG.info(
-            "开始签发证书 domain=%s reason=%s validity_days=%d curve=%s",
-            domain.domain,
+            "开始签发证书，%s。新证书申请有效期 %d 天，曲线 %s",
             reason,
             self.settings.certificate_validity_days,
             self.settings.certificate_curve,
+            extra={"domain": domain.domain, "cert_id": domain.current_cert_id},
         )
         private_key, csr = create_csr(domain.domain, self.settings.certificate_curve)
         order = self.database.start_order(
@@ -231,11 +248,13 @@ class CertificateJob:
                     self.database.remove_order(order)
             if cleanup_error is not None:
                 LOG.error(
-                    "DNS 验证记录清理失败 domain=%s zone_id=%s cert_id=%s %s",
-                    domain.domain,
-                    domain.zone_id,
-                    cert_id,
-                    cleanup_error,
+                    "DNS 验证记录清理失败，%s",
+                    error_details(cleanup_error, "清理 DNS 验证记录"),
+                    extra={
+                        "domain": domain.domain,
+                        "zone_id": domain.zone_id,
+                        "cert_id": cert_id,
+                    },
                 )
             raise JobError(
                 exc.stage, exc.code, exc.request_id, cert_id=cert_id
@@ -264,9 +283,8 @@ class CertificateJob:
             order = replace(order, zerossl_id=data["id"])
             self.database.save_order(order)
             LOG.info(
-                "已创建 ZeroSSL 订单 domain=%s zerossl_id=%s",
-                domain.domain,
-                order.zerossl_id,
+                "已创建 ZeroSSL 订单",
+                extra={"domain": domain.domain, "zerossl_id": order.zerossl_id},
             )
         else:
             data = self.zerossl.get(order.zerossl_id)
@@ -279,7 +297,8 @@ class CertificateJob:
             order.zerossl_id, domain.domain, order.private_key_pem
         )
         LOG.info(
-            "已下载并校验证书 domain=%s zerossl_id=%s", domain.domain, order.zerossl_id
+            "已下载并校验证书",
+            extra={"domain": domain.domain, "zerossl_id": order.zerossl_id},
         )
         self.database.check_connection()
         cert_id, request_id = self.cloud.upload_certificate(
@@ -289,11 +308,13 @@ class CertificateJob:
             order, Certificate(cert_id, issued.not_before, issued.not_after)
         )
         LOG.info(
-            "证书已上传 domain=%s cert_id=%s request_id=%s expires_at=%s",
-            domain.domain,
-            cert_id,
-            request_id or "-",
+            "证书已上传，有效期至 %s",
             issued.not_after.isoformat(timespec="seconds"),
+            extra={
+                "domain": domain.domain,
+                "cert_id": cert_id,
+                "request_id": request_id or None,
+            },
         )
         return order
 
@@ -318,10 +339,9 @@ class CertificateJob:
                 raise JobError("等待证书签发", "UnexpectedZeroSSLOrderStatus")
             if status != previous_status:
                 LOG.info(
-                    "ZeroSSL 订单状态 domain=%s zerossl_id=%s status=%s",
-                    domain.domain,
-                    order.zerossl_id,
+                    "ZeroSSL 订单状态为 %s",
                     status,
+                    extra={"domain": domain.domain, "zerossl_id": order.zerossl_id},
                 )
                 previous_status = status
             if status in {"issued", "expiring_soon"}:
@@ -340,18 +360,19 @@ class CertificateJob:
                     order = replace(order, verified=True)
                     self.database.save_order(order)
                     LOG.info(
-                        "ZeroSSL 已受理 DNS 验证 domain=%s zerossl_id=%s",
-                        domain.domain,
-                        order.zerossl_id,
+                        "ZeroSSL 已受理 DNS 验证",
+                        extra={"domain": domain.domain, "zerossl_id": order.zerossl_id},
                     )
                     data = result
                     continue
 
             if not self._next_poll(deadline):
                 LOG.info(
-                    "等待 DNS 验证或签发，将在下次运行继续 domain=%s zerossl_id=%s",
-                    domain.domain,
-                    order.zerossl_id,
+                    "等待 DNS 验证或签发达到本轮时限 %d 秒。订单状态为 %s，"
+                    "将在下次运行继续",
+                    self.settings.issuance_wait_seconds,
+                    status,
+                    extra={"domain": domain.domain, "zerossl_id": order.zerossl_id},
                 )
                 return None
             data = self.zerossl.get(order.zerossl_id)
@@ -367,11 +388,13 @@ class CertificateJob:
         order = replace(order, dns_record_id=record_id)
         self.database.save_order(order)
         LOG.info(
-            "DNSPod 验证 CNAME 已就绪 domain=%s dns_name=%s record_id=%s request_id=%s",
-            domain.domain,
-            order.dns_name,
-            record_id or "-",
-            request_id or "-",
+            "DNSPod 验证 CNAME 已就绪",
+            extra={
+                "domain": domain.domain,
+                "dns_name": order.dns_name,
+                "record_id": record_id,
+                "request_id": request_id or None,
+            },
         )
         return order
 
@@ -384,11 +407,13 @@ class CertificateJob:
         order = replace(order, dns_name=None, dns_target=None, dns_record_id=None)
         self.database.save_order(order)
         LOG.info(
-            "DNSPod 验证记录清理完成 domain=%s zerossl_id=%s deleted=%d request_ids=%s",
-            domain.domain,
-            order.zerossl_id,
+            "DNSPod 验证记录清理完成 deleted=%d",
             len(request_ids),
-            ",".join(filter(None, request_ids)) or "-",
+            extra={
+                "domain": domain.domain,
+                "zerossl_id": order.zerossl_id,
+                "request_ids": [request_id for request_id in request_ids if request_id],
+            },
         )
         return order
 
@@ -407,11 +432,13 @@ class CertificateJob:
                 ) from None
             raise
         LOG.info(
-            "TEO 绑定已提交 domain=%s zone_id=%s cert_id=%s request_id=%s",
-            domain.domain,
-            domain.zone_id,
-            cert_id,
-            request_id or "-",
+            "TEO 绑定已提交",
+            extra={
+                "domain": domain.domain,
+                "zone_id": domain.zone_id,
+                "cert_id": cert_id,
+                "request_id": request_id or None,
+            },
         )
 
     def _next_poll(self, deadline: float) -> bool:

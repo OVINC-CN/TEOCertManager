@@ -1,11 +1,15 @@
 """使用腾讯云 SDK 管理 DNSPod、SSL 和 EdgeOne 资源。"""
 
+import logging
 import re
 
+from requests import RequestException, Response
+from tencentcloud.common.abstract_client import AbstractClient
 from tencentcloud.common.credential import Credential
 from tencentcloud.common.exception.tencent_cloud_sdk_exception import (
     TencentCloudSDKException,
 )
+from tencentcloud.common.http.request import RequestInternal
 from tencentcloud.common.profile.client_profile import ClientProfile
 from tencentcloud.common.profile.http_profile import HttpProfile
 from tencentcloud.dnspod.v20210323 import dnspod_client
@@ -18,12 +22,41 @@ from tencentcloud.teo.v20220901 import teo_client
 from .models import Domain, JobError, Order, Settings
 from .zerossl import normalize_dns
 
+LOG = logging.getLogger(__name__)
+
 _CERTIFICATE_NOT_FOUND = "FailedOperation.CertificateNotFound"
 _DNS_RECORD_NOT_FOUND = "InvalidParameter.RecordIdInvalid"
 
 
+def _log_responses(client: AbstractClient, service: str) -> None:
+    """在 SDK 检查状态码和解析结果之前记录响应体。"""
+    send_request = client.request.send_request
+
+    def send_and_log(request: RequestInternal) -> Response:
+        response = send_request(request)
+        if not LOG.isEnabledFor(logging.INFO):
+            return response
+        try:
+            body = response.text
+        except RequestException:
+            # 由 SDK 处理响应读取错误。
+            return response
+        LOG.info(
+            body,
+            extra={
+                "provider": "tencentcloud",
+                "service": service,
+                "api": request.header.get("X-TC-Action"),
+                "status_code": response.status_code,
+            },
+        )
+        return response
+
+    client.request.send_request = send_and_log
+
+
 def _call(method, request):
-    """统一转换 SDK 错误，禁止原始错误文本进入任务日志。"""
+    """将 SDK 错误转换成任务可识别的错误码和请求 ID。"""
     try:
         return method(request)
     except TencentCloudSDKException as exc:
@@ -47,6 +80,9 @@ class TencentCloud:
         self.dns = dnspod_client.DnspodClient(credentials, "", profile)
         self.ssl = ssl_client.SslClient(credentials, "", profile)
         self.teo = teo_client.TeoClient(credentials, "", profile)
+        _log_responses(self.dns, "dnspod")
+        _log_responses(self.ssl, "ssl")
+        _log_responses(self.teo, "teo")
 
     @staticmethod
     def _dns_parameters(order: Order) -> tuple[str, str, str, str]:

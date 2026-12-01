@@ -1,5 +1,6 @@
 """调用 ZeroSSL REST API 并校验签发的证书。"""
 
+import logging
 import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -12,6 +13,8 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
 from .models import JobError, Settings
+
+LOG = logging.getLogger(__name__)
 
 
 def normalize_dns(name: str) -> str:
@@ -64,7 +67,7 @@ class ZeroSSL:
     def _request(
         self, method: str, path: str, stage: str, data: dict | None = None
     ) -> dict[str, Any]:
-        """只解析服务端错误码，原始响应及带密钥的请求地址留在客户端内。"""
+        """记录响应体，并将服务端错误码转换为任务错误。"""
         try:
             response = self.session.request(
                 method,
@@ -77,6 +80,16 @@ class ZeroSSL:
         except requests.RequestException as exc:
             raise JobError(stage, type(exc).__name__) from None
 
+        LOG.info(
+            response.text,
+            extra={
+                "provider": "zerossl",
+                "method": method,
+                "path": f"/{path}",
+                "stage": stage,
+                "status_code": response.status_code,
+            },
+        )
         try:
             body = response.json()
         except ValueError:

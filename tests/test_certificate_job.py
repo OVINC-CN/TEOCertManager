@@ -1,10 +1,12 @@
 """验证证书生命周期、外部请求和日志格式的关键边界。"""
 
 import io
+import json
 import logging
 import os
 import time
 import unittest
+import warnings
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -13,6 +15,7 @@ from unittest.mock import Mock, patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
+from requests import Response
 from tencentcloud.common.exception.tencent_cloud_sdk_exception import (
     TencentCloudSDKException,
 )
@@ -85,7 +88,10 @@ class CertificateJobTest(unittest.TestCase):
         )
         self.database.certificate.return_value = certificate
 
-        with patch("teocertmanager.job.randint", side_effect=[35, 45]):
+        with (
+            patch("teocertmanager.job.randint", side_effect=[35, 45]),
+            self.assertLogs("teocertmanager.job", level="INFO") as logs,
+        ):
             self.assertTrue(self.job.process_domain(domain))
             self.database.start_order.assert_not_called()
 
@@ -98,6 +104,21 @@ class CertificateJobTest(unittest.TestCase):
                     )
                 )
         self.database.start_order.assert_called_once()
+        formatter = main.JsonFormatter()
+        skipped = json.loads(formatter.format(logs.records[1]))
+        started = json.loads(formatter.format(logs.records[-1]))
+        self.assertEqual(skipped["cert_id"], certificate.cert_id)
+        self.assertEqual(started["cert_id"], second.cert_id)
+        self.assertIn(
+            "当前证书无需续签，剩余有效期比例达到本轮续签阈值 35%", skipped["msg"]
+        )
+        self.assertIn("剩余有效期比例低于本轮续签阈值 45%", started["msg"])
+        validity = (
+            f"当前证书有效期为 {certificate.not_before.isoformat(timespec='seconds')}"
+            f" 至 {certificate.not_after.isoformat(timespec='seconds')}"
+        )
+        self.assertIn(validity, skipped["msg"])
+        self.assertIn(validity, started["msg"])
 
     def test_renewal_threshold_is_drawn_once_per_certificate_per_run(self):
         """同轮共用证书的域名使用相同阈值，下轮重新抽取。"""
@@ -140,31 +161,82 @@ class CertificateJobTest(unittest.TestCase):
         with self.assertLogs("teocertmanager.job", level="INFO") as logs:
             self.assertEqual(self.job.run(), 0)
 
-        self.assertIn(
-            f"跳过域名，EdgeOne 中不存在 domain={DOMAIN.domain} "
-            f"zone_id={DOMAIN.zone_id}",
-            "\n".join(logs.output),
+        formatter = main.JsonFormatter()
+        loaded = json.loads(formatter.format(logs.records[0]))
+        self.assertEqual(loaded["msg"], "已读取域名配置 count=2")
+        self.assertNotIn("count", loaded)
+        skipped = json.loads(formatter.format(logs.records[1]))
+        self.assertEqual(skipped["msg"], "跳过域名，EdgeOne 中不存在")
+        self.assertEqual(skipped["domain"], DOMAIN.domain)
+        self.assertEqual(skipped["zone_id"], DOMAIN.zone_id)
+        started = json.loads(formatter.format(logs.records[2]))
+        self.assertEqual(started["msg"], "开始处理域名")
+        self.assertEqual(started["cert_id"], CERTIFICATE.cert_id)
+        self.assertNotIn("current_cert_id", started)
+        summary = json.loads(formatter.format(logs.records[-1]))
+        self.assertEqual(
+            summary["msg"],
+            "任务汇总 complete=1 pending=0 skipped=1 domain_errors=0 "
+            "deleted=0 cleanup_errors=0",
         )
-        self.assertIn("complete=1 pending=0 skipped=1 domain_errors=0", logs.output[-1])
+        self.assertEqual(set(summary), {"time", "level", "msg"})
         self.database.order.assert_called_once_with(existing)
         self.database.start_order.assert_not_called()
         self.assertEqual(self.zerossl.mock_calls, [])
 
     def test_edgeone_lookup_failure_counts_as_domain_error(self):
         """查询失败计入域名错误，并阻止证书操作。"""
-        self.database.domains.return_value = [DOMAIN]
+        self.database.domains.return_value = [
+            replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
+        ]
         self.database.expired_certificate_ids.return_value = []
         self.cloud.acceleration_domain_exists.side_effect = JobError(
-            "DescribeAccelerationDomains", "UnauthorizedOperation.NoPermission"
+            "DescribeAccelerationDomains",
+            "UnauthorizedOperation.NoPermission",
+            "request-test",
         )
 
         with self.assertLogs("teocertmanager.job", level="INFO") as logs:
             self.assertEqual(self.job.run(), 1)
 
-        self.assertIn("stage=DescribeAccelerationDomains", "\n".join(logs.output))
-        self.assertIn("skipped=0 domain_errors=1", logs.output[-1])
+        failure = json.loads(main.JsonFormatter().format(logs.records[1]))
+        self.assertEqual(
+            failure["msg"],
+            "域名处理失败，DescribeAccelerationDomains（UnauthorizedOperation.NoPermission）"
+            "，请求 ID request-test",
+        )
+        self.assertEqual(failure["domain"], DOMAIN.domain)
+        self.assertEqual(failure["cert_id"], CERTIFICATE.cert_id)
+        self.assertTrue(
+            {"stage", "code", "request_id", "current_cert_id"}.isdisjoint(failure)
+        )
+        summary = logs.records[-1]
+        self.assertIn("skipped=0 domain_errors=1", summary.getMessage())
         self.database.order.assert_not_called()
         self.database.start_order.assert_not_called()
+
+    def test_binding_failure_logs_target_certificate(self):
+        """更换证书时，绑定失败日志记录本次绑定的目标证书。"""
+        self.database.domains.return_value = [
+            replace(DOMAIN, current_cert_id="old-cert")
+        ]
+        self.database.expired_certificate_ids.return_value = []
+        self.database.order.return_value = Order(
+            DOMAIN.id,
+            "attempt",
+            DOMAIN.dns_zone,
+            90,
+            uploaded_cert_id=CERTIFICATE.cert_id,
+        )
+        self.cloud.bind_certificate.side_effect = JobError(
+            "ModifyHostsCertificate", "TemporaryFailure"
+        )
+
+        with self.assertLogs("teocertmanager.job", level="ERROR") as logs:
+            self.assertEqual(self.job.run(), 1)
+
+        (failure,) = logs.records
+        self.assertEqual(failure.cert_id, CERTIFICATE.cert_id)
 
     def test_resume_existing_order_when_dns_is_pending(self):
         """DNS 尚未生效时保留签发订单，下一次直接查询已有订单。"""
@@ -184,8 +256,15 @@ class CertificateJobTest(unittest.TestCase):
         self.zerossl.verify.return_value = None
         self.cloud.ensure_challenge.return_value = (12, "")
 
-        with patch.object(self.job, "_next_poll", return_value=False):
+        with (
+            patch.object(self.job, "_next_poll", return_value=False),
+            self.assertLogs("teocertmanager.job", level="INFO") as logs,
+        ):
             self.assertFalse(self.job.process_domain(DOMAIN))
+        self.assertIn(
+            f"本轮时限 {SETTINGS.issuance_wait_seconds} 秒。订单状态为 draft",
+            logs.records[-1].getMessage(),
+        )
         self.zerossl.get.assert_called_once_with("zero-id")
         self.zerossl.create.assert_not_called()
         self.database.remove_order.assert_not_called()
@@ -297,7 +376,16 @@ class CertificateJobTest(unittest.TestCase):
 
 
 class ClientAndLogTest(unittest.TestCase):
-    """检查生成材料、云端请求参数及日志脱敏。"""
+    """检查生成材料、云端请求参数及日志格式。"""
+
+    @staticmethod
+    def _response(body: str, status_code: int) -> Response:
+        response = Response()
+        response.status_code = status_code
+        response.headers["Content-Type"] = "application/json"
+        response.encoding = "utf-8"
+        response._content = body.encode("utf-8")
+        return response
 
     def test_lookup_edgeone_domain_uses_exact_name_within_zone(self):
         """精确查询域名，空列表、泛域名和站点缺失都不算命中。"""
@@ -405,31 +493,120 @@ class ClientAndLogTest(unittest.TestCase):
         self.assertEqual(request.CertificateId, CERTIFICATE.cert_id)
         self.assertIs(request.IsCheckResource, False)
 
-    def test_single_line_formatter_and_redacted_failure(self):
-        """验证容器时区、INFO/ERROR 格式及原始错误不泄漏。"""
-        formatter = main.SingleLineFormatter("%(asctime)s %(levelname)s %(message)s")
-        record = logging.LogRecord(
-            "test", logging.INFO, __file__, 1, "第一行\n第二行", (), None
+    def test_zerossl_logs_success_and_invalid_response_bodies(self):
+        """ZeroSSL 响应在业务解析前完整写入 msg。"""
+        success_body = '{\n "status": "issued", "unknown": "值"\n}'
+        error_body = "网关错误\n请稍后重试"
+        session = Mock()
+        session.request.side_effect = [
+            self._response(success_body, 200),
+            self._response(error_body, 502),
+        ]
+        zerossl = ZeroSSL(SETTINGS, session)
+        with self.assertLogs("teocertmanager.zerossl", level="INFO") as logs:
+            self.assertEqual(zerossl.get("zero-id")["status"], "issued")
+            with self.assertRaisesRegex(JobError, "HTTP502"):
+                zerossl.get("zero-id")
+
+        formatter = main.JsonFormatter()
+        success, error = [
+            json.loads(formatter.format(record)) for record in logs.records
+        ]
+        self.assertEqual(success["msg"], success_body)
+        self.assertEqual(success["path"], "/certificates/zero-id")
+        self.assertEqual(success["method"], "GET")
+        self.assertEqual(error["msg"], error_body)
+        self.assertEqual(error["status_code"], 502)
+        self.assertNotIn(SETTINGS.zerossl_api_key, formatter.format(logs.records[0]))
+
+    def test_tencent_logs_response_before_sdk_processing(self):
+        """保留 SDK 模型之外的字段和 SDK 转换成异常的响应体。"""
+        edgeone_body = '{"Response":{"RequestId":"teo-id","FutureField":{"value":1}}}'
+        ssl_body = (
+            '{"Response":{"Error":{"Code":"FailedOperation.CertificateNotFound",'
+            '"Message":"证书不存在"},"RequestId":"ssl-id"}}'
         )
+        dns_body = "Gateway error\nPlease retry"
+        cloud = TencentCloud(SETTINGS)
+        with (
+            patch.object(
+                cloud.teo.request.conn,
+                "request",
+                return_value=self._response(edgeone_body, 200),
+            ),
+            patch.object(
+                cloud.ssl.request.conn,
+                "request",
+                return_value=self._response(ssl_body, 200),
+            ),
+            patch.object(
+                cloud.dns.request.conn,
+                "request",
+                return_value=self._response(dns_body, 502),
+            ),
+            self.assertLogs("teocertmanager.tencent", level="INFO") as logs,
+        ):
+            self.assertFalse(cloud.acceleration_domain_exists(DOMAIN))
+            self.assertFalse(cloud.certificate_exists(CERTIFICATE.cert_id))
+            with self.assertRaisesRegex(JobError, "ServerNetworkError"):
+                cloud._dns_records(DOMAIN.dns_zone, "_test")
+
+        formatter = main.JsonFormatter()
+        responses = [json.loads(formatter.format(record)) for record in logs.records]
+        self.assertEqual(
+            [(r["service"], r["api"], r["status_code"], r["msg"]) for r in responses],
+            [
+                ("teo", "DescribeAccelerationDomains", 200, edgeone_body),
+                ("ssl", "DescribeCertificate", 200, ssl_body),
+                ("dnspod", "DescribeRecordList", 502, dns_body),
+            ],
+        )
+
+    def test_json_formatter_and_redacted_failure(self):
+        """验证容器时区、单行 JSON 及任务错误消息。"""
+        formatter = main.JsonFormatter()
+        message = "第一行\r\n第二行\u2028第三行"
+        record = logging.LogRecord("test", logging.INFO, __file__, 1, message, (), None)
         try:
             for zone, offset in (("Asia/Shanghai", "+08:00"), ("UTC", "+00:00")):
                 with patch.dict(os.environ, {"TZ": zone}):
                     time.tzset()
-                    self.assertTrue(
-                        formatter.format(record).endswith(
-                            f"{offset} INFO 第一行\\n第二行"
-                        )
-                    )
+                    formatted = formatter.format(record)
+                    self.assertEqual(len(formatted.splitlines()), 1)
+                    entry = json.loads(formatted)
+                    self.assertTrue(entry["time"].endswith(offset))
+                    self.assertEqual(entry["level"], "INFO")
+                    self.assertEqual(entry["msg"], message)
         finally:
             time.tzset()
 
         output = io.StringIO()
-        with patch.object(main.sys, "stdout", output):
-            with patch.object(
-                main, "connect", side_effect=RuntimeError("hidden-secret\nsecond line")
-            ):
+
+        def fail_to_connect():
+            warnings.warn("测试运行时警告", RuntimeWarning, stacklevel=1)
+            raise RuntimeError("hidden-secret\nsecond line")
+
+        with (
+            warnings.catch_warnings(),
+            patch.object(logging, "_warnings_showwarning", None),
+            patch.object(logging.getLogger(), "handlers", []),
+            patch.object(main.sys, "stdout", output),
+            patch.object(main, "connect", side_effect=fail_to_connect),
+        ):
+            warnings.simplefilter("always", RuntimeWarning)
+            root = logging.getLogger()
+            previous_level = root.level
+            try:
                 self.assertEqual(main.main(), 1)
-        logs = output.getvalue().splitlines()
-        self.assertEqual(len(logs), 3)
-        self.assertIn(" ERROR ", logs[1])
+            finally:
+                root.setLevel(previous_level)
+        logs = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(len(logs), 4)
+        self.assertEqual(logs[1]["level"], "WARNING")
+        self.assertIn("测试运行时警告", logs[1]["msg"])
+        self.assertEqual(logs[2]["level"], "ERROR")
+        self.assertEqual(logs[2]["msg"], "证书管理任务失败，连接数据库（RuntimeError）")
+        self.assertTrue({"stage", "code"}.isdisjoint(logs[2]))
+        self.assertEqual(logs[3]["msg"], "证书管理任务结束 exit_code=1")
+        self.assertNotIn("exit_code", logs[3])
         self.assertNotIn("hidden-secret", output.getvalue())

@@ -1,5 +1,6 @@
 """运行一次证书任务并将结果作为进程退出码返回。"""
 
+import json
 import logging
 import re
 import sys
@@ -16,8 +17,10 @@ from teocertmanager.zerossl import ZeroSSL
 LOG = logging.getLogger("teocertmanager")
 
 
-class SingleLineFormatter(logging.Formatter):
-    """使用容器本地时间，保证一条日志只输出一行。"""
+class JsonFormatter(logging.Formatter):
+    """将日志消息和附加字段写成单行 JSON。"""
+
+    _standard_fields = vars(logging.makeLogRecord({})).keys() | {"message", "asctime"}
 
     def formatTime(self, record: logging.LogRecord, datefmt: str | None = None) -> str:
         """从日志记录产生的时刻计算容器时区的实际偏移。"""
@@ -28,19 +31,30 @@ class SingleLineFormatter(logging.Formatter):
         )
 
     def format(self, record: logging.LogRecord) -> str:
-        """转义消息中常见的换行符。"""
+        """保留字段类型，并转义 JSON 允许的 Unicode 换行符。"""
+        entry = {
+            "time": self.formatTime(record),
+            "level": record.levelname,
+            "msg": super().format(record),
+        }
+        entry.update(
+            (key, value)
+            for key, value in vars(record).items()
+            if key not in self._standard_fields and key not in entry
+        )
         return re.sub(
-            r"\r\n|[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]",
-            lambda _: r"\n",
-            super().format(record),
+            r"[\x85\u2028\u2029]",
+            lambda match: f"\\u{ord(match[0]):04x}",
+            json.dumps(entry, ensure_ascii=False),
         )
 
 
 def main() -> int:
     """初始化日志和客户端，在当前进程完成后关闭连接。"""
     handler = logging.StreamHandler(sys.stdout)
-    handler.setFormatter(SingleLineFormatter("%(asctime)s %(levelname)s %(message)s"))
+    handler.setFormatter(JsonFormatter())
     logging.basicConfig(level=logging.INFO, handlers=[handler], force=True)
+    logging.captureWarnings(True)
     LOG.info("证书管理任务开始")
     stage = "连接数据库"
     exit_code = 1
@@ -68,7 +82,7 @@ def main() -> int:
                 exit_code = 0
     except Exception as exc:
         exit_code = 1
-        LOG.error("证书管理任务失败 %s", error_details(exc, stage))
+        LOG.error("证书管理任务失败，%s", error_details(exc, stage))
     LOG.info("证书管理任务结束 exit_code=%d", exit_code)
     return exit_code
 
