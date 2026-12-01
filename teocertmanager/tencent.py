@@ -214,6 +214,26 @@ class TencentCloud:
             raise JobError("DeleteCertificate", "DeleteResultFalse", response.RequestId)
         return True, response.RequestId
 
+    def acceleration_domain_exists(self, domain: Domain) -> bool:
+        """查询指定站点下是否已接入该加速域名。"""
+        name_filter = teo.AdvancedFilter()
+        name_filter.Name = "domain-name"
+        name_filter.Values = [domain.domain]
+        name_filter.Fuzzy = False
+        request = teo.DescribeAccelerationDomainsRequest()
+        request.ZoneId = domain.zone_id
+        request.Filters = [name_filter]
+        try:
+            response = _call(self.teo.DescribeAccelerationDomains, request)
+        except JobError as exc:
+            if exc.code == "ResourceNotFound":
+                return False
+            raise
+        return any(
+            normalize_dns(record.DomainName or "") == domain.domain
+            for record in (response.AccelerationDomains or [])
+        )
+
     def bind_certificate(self, domain: Domain, cert_id: str) -> str:
         """将腾讯云托管证书设置为单个 EdgeOne 域名的服务端证书。"""
         request = teo.ModifyHostsCertificateRequest()

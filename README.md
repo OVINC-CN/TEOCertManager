@@ -20,7 +20,7 @@ VALUES ('<TEO Zone ID>', 'www.example.com', 'example.com');
 
 `job_settings.renewal_threshold_min` 和 `renewal_threshold_max` 配置剩余有效期的比例范围，保留两位小数，需满足 `0 < min < max < 1`。默认 30%～50%，对应 90 天证书到期前 27～45 天。每轮 Job 以 0.01 为步长为每张待检查的证书抽取一次阈值，剩余有效期比例低于该阈值时发起续签。下轮运行重新抽取。升级时将旧版自定义阈值和其 75% 分别取两位小数作为上限和下限，必要时调整边界以保留有效范围。
 
-腾讯云账号需要 DNSPod 的 `DescribeRecordList`、`DescribeRecord`、`CreateRecord`、`DeleteRecord`，SSL 的 `UploadCertificate`、`DescribeCertificate`、`DeleteCertificate`，以及 EdgeOne 的 `ModifyHostsCertificate` 权限。仓库中的 Job 每个域名管理一张 TEO 服务端证书，绑定时向 TEO 提交该证书 ID。
+腾讯云账号需要 DNSPod 的 `DescribeRecordList`、`DescribeRecord`、`CreateRecord`、`DeleteRecord`，SSL 的 `UploadCertificate`、`DescribeCertificate`、`DeleteCertificate`，以及 EdgeOne 的 `DescribeAccelerationDomains`、`ModifyHostsCertificate` 权限。仓库中的 Job 每个域名管理一张 TEO 服务端证书，绑定时向 TEO 提交该证书 ID。
 
 `domains.current_cert_id` 默认为 `NULL`。如要纳入已存在的证书，先把它的 ID 和 UTC 起止时间录入 `certificates`，再更新域名引用。数据库中的过期证书均会直接提交腾讯云删除。数据库及其备份应限制访问，因为其中保存云端凭据以及尚未上传的证书私钥。
 
@@ -51,7 +51,7 @@ docker run --rm --platform linux/amd64 \
   -e TZ=Asia/Shanghai teocertmanager:local
 ```
 
-Job 一轮完成后退出。ZeroSSL 签发超过本轮等待时间时保存进度。EdgeOne 绑定接口返回成功后，Job 当轮更新 `domains.current_cert_id`，后续按数据库记录判断是否续签。退出码 `0` 表示本轮处理成功、已保存等待状态或已有 Job 在运行。退出码 `1` 表示至少一项操作失败。
+Job 在每轮处理各域名前，按站点 ID 和域名查询 EdgeOne。域名不存在时记录 INFO 日志并跳过，计入汇总的 `skipped`。查询出错时按域名处理失败记录。ZeroSSL 签发超过本轮等待时间时保存进度。EdgeOne 绑定接口返回成功后，Job 当轮更新 `domains.current_cert_id`，后续按数据库记录判断是否续签。退出码 `0` 表示本轮无操作失败或已有 Job 在运行。退出码 `1` 表示至少一项操作失败。
 
 日志逐行写入 stdout，时间遵循容器时区，例如 `2026-11-30T09:15:12+08:00 INFO 证书管理任务开始`。重要操作用 `INFO`，失败用 `ERROR`。
 

@@ -49,16 +49,13 @@ class CertificateJob:
         self._renewal_thresholds.clear()
         domains = self.database.domains()
         LOG.info("已读取域名配置 count=%d", len(domains))
-        complete = pending = domain_errors = deleted = cleanup_errors = 0
+        complete = pending = skipped = domain_errors = deleted = cleanup_errors = 0
         for domain in domains:
-            LOG.info(
-                "开始处理域名 domain=%s zone_id=%s current_cert_id=%s",
-                domain.domain,
-                domain.zone_id,
-                domain.current_cert_id or "-",
-            )
             try:
-                if self.process_domain(domain):
+                result = self.process_domain(domain)
+                if result is None:
+                    skipped += 1
+                elif result:
                     complete += 1
                 else:
                     pending += 1
@@ -95,18 +92,19 @@ class CertificateJob:
                 )
 
         LOG.info(
-            "任务汇总 complete=%d pending=%d domain_errors=%d "
+            "任务汇总 complete=%d pending=%d skipped=%d domain_errors=%d "
             "deleted=%d cleanup_errors=%d",
             complete,
             pending,
+            skipped,
             domain_errors,
             deleted,
             cleanup_errors,
         )
         return int(bool(domain_errors or cleanup_errors))
 
-    def process_domain(self, domain: Domain) -> bool:
-        """恢复进行中的订单，或根据当前证书的有效期决定是否续签。"""
+    def process_domain(self, domain: Domain) -> bool | None:
+        """检查域名是否接入 EO，再处理证书。跳过时返回 None。"""
         domain = replace(
             domain,
             domain=normalize_dns(domain.domain),
@@ -124,6 +122,20 @@ class CertificateJob:
         ):
             raise JobError("校验域名配置", "InvalidDomainOrDnsZone")
 
+        if not self.cloud.acceleration_domain_exists(domain):
+            LOG.info(
+                "跳过域名，EdgeOne 中不存在 domain=%s zone_id=%s",
+                domain.domain,
+                domain.zone_id,
+            )
+            return None
+
+        LOG.info(
+            "开始处理域名 domain=%s zone_id=%s current_cert_id=%s",
+            domain.domain,
+            domain.zone_id,
+            domain.current_cert_id or "-",
+        )
         order = self.database.order(domain)
         if order:
             LOG.info(

@@ -13,6 +13,9 @@ from unittest.mock import Mock, patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
+from tencentcloud.common.exception.tencent_cloud_sdk_exception import (
+    TencentCloudSDKException,
+)
 
 import main
 from teocertmanager.database import Database
@@ -52,6 +55,7 @@ class CertificateJobTest(unittest.TestCase):
         self.job = CertificateJob(self.database, SETTINGS, self.zerossl, self.cloud)
         self.database.order.return_value = None
         self.database.certificate.return_value = CERTIFICATE
+        self.cloud.acceleration_domain_exists.return_value = True
 
     def test_renewal_boundary(self):
         """剩余时间恰好在 50% 或 30% 的边界时跳过续签。"""
@@ -112,11 +116,54 @@ class CertificateJobTest(unittest.TestCase):
         self.database.start_order.assert_not_called()
 
     def test_current_certificate_uses_local_record(self):
-        """有效期充足的当前证书只按数据库记录判断。"""
+        """确认域名已接入后，按数据库中的证书有效期判断是否续签。"""
         domain = replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
 
         self.assertTrue(self.job.process_domain(domain))
-        self.assertEqual(self.cloud.mock_calls, [])
+        self.cloud.acceleration_domain_exists.assert_called_once_with(domain)
+        self.cloud.certificate_exists.assert_not_called()
+        self.cloud.bind_certificate.assert_not_called()
+        self.database.start_order.assert_not_called()
+
+    def test_missing_edgeone_domain_skips_orders_and_continues(self):
+        """跳过缺失域名，其他域名仍可处理，汇总中记录跳过次数。"""
+        existing = replace(
+            DOMAIN,
+            id=2,
+            domain="other.example.com",
+            current_cert_id=CERTIFICATE.cert_id,
+        )
+        self.database.domains.return_value = [DOMAIN, existing]
+        self.database.expired_certificate_ids.return_value = []
+        self.cloud.acceleration_domain_exists.side_effect = [False, True]
+
+        with self.assertLogs("teocertmanager.job", level="INFO") as logs:
+            self.assertEqual(self.job.run(), 0)
+
+        self.assertIn(
+            f"跳过域名，EdgeOne 中不存在 domain={DOMAIN.domain} "
+            f"zone_id={DOMAIN.zone_id}",
+            "\n".join(logs.output),
+        )
+        self.assertIn("complete=1 pending=0 skipped=1 domain_errors=0", logs.output[-1])
+        self.database.order.assert_called_once_with(existing)
+        self.database.start_order.assert_not_called()
+        self.assertEqual(self.zerossl.mock_calls, [])
+
+    def test_edgeone_lookup_failure_counts_as_domain_error(self):
+        """查询失败计入域名错误，并阻止证书操作。"""
+        self.database.domains.return_value = [DOMAIN]
+        self.database.expired_certificate_ids.return_value = []
+        self.cloud.acceleration_domain_exists.side_effect = JobError(
+            "DescribeAccelerationDomains", "UnauthorizedOperation.NoPermission"
+        )
+
+        with self.assertLogs("teocertmanager.job", level="INFO") as logs:
+            self.assertEqual(self.job.run(), 1)
+
+        self.assertIn("stage=DescribeAccelerationDomains", "\n".join(logs.output))
+        self.assertIn("skipped=0 domain_errors=1", logs.output[-1])
+        self.database.order.assert_not_called()
         self.database.start_order.assert_not_called()
 
     def test_resume_existing_order_when_dns_is_pending(self):
@@ -251,6 +298,36 @@ class CertificateJobTest(unittest.TestCase):
 
 class ClientAndLogTest(unittest.TestCase):
     """检查生成材料、云端请求参数及日志脱敏。"""
+
+    def test_lookup_edgeone_domain_uses_exact_name_within_zone(self):
+        """精确查询域名，空列表、泛域名和站点缺失都不算命中。"""
+        cloud = TencentCloud(SETTINGS)
+        cloud.teo = Mock()
+        cloud.teo.DescribeAccelerationDomains.side_effect = [
+            SimpleNamespace(AccelerationDomains=None),
+            SimpleNamespace(
+                AccelerationDomains=[SimpleNamespace(DomainName="*.example.com")]
+            ),
+            SimpleNamespace(
+                AccelerationDomains=[SimpleNamespace(DomainName="WWW.EXAMPLE.COM.")]
+            ),
+            TencentCloudSDKException("ResourceNotFound", "missing zone"),
+            TencentCloudSDKException("UnauthorizedOperation.NoPermission", "denied"),
+        ]
+
+        self.assertFalse(cloud.acceleration_domain_exists(DOMAIN))
+        self.assertFalse(cloud.acceleration_domain_exists(DOMAIN))
+        self.assertTrue(cloud.acceleration_domain_exists(DOMAIN))
+        self.assertFalse(cloud.acceleration_domain_exists(DOMAIN))
+        with self.assertRaisesRegex(JobError, "UnauthorizedOperation.NoPermission"):
+            cloud.acceleration_domain_exists(DOMAIN)
+
+        request = cloud.teo.DescribeAccelerationDomains.call_args.args[0]
+        self.assertEqual(request.ZoneId, DOMAIN.zone_id)
+        (name_filter,) = request.Filters
+        self.assertEqual(name_filter.Name, "domain-name")
+        self.assertEqual(name_filter.Values, [DOMAIN.domain])
+        self.assertIs(name_filter.Fuzzy, False)
 
     def test_p384_csr_and_leaf_certificate(self):
         """用真实签名材料检查 CSR 和下载证书的 P-384 公钥。"""
