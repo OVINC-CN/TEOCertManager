@@ -7,14 +7,15 @@ import os
 import time
 import unittest
 import warnings
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from requests import Response
 from tencentcloud.common.exception.tencent_cloud_sdk_exception import (
     TencentCloudSDKException,
@@ -33,7 +34,8 @@ SETTINGS = Settings(
     "test-sk",
     None,
     "test-key",
-    "secp384r1",
+    "ECDSA",
+    384,
     90,
     15,
     1,
@@ -417,37 +419,81 @@ class ClientAndLogTest(unittest.TestCase):
         self.assertEqual(name_filter.Values, [DOMAIN.domain])
         self.assertIs(name_filter.Fuzzy, False)
 
-    def test_p384_csr_and_leaf_certificate(self):
-        """用真实签名材料检查 CSR 和下载证书的 P-384 公钥。"""
-        key_pem, csr_pem = create_csr(DOMAIN.domain, "secp384r1")
-        csr = x509.load_pem_x509_csr(csr_pem)
-        self.assertEqual(csr.public_key().curve.name, "secp384r1")
-        self.assertEqual(csr.signature_hash_algorithm.name, "sha384")
-        self.assertTrue(csr.is_signature_valid)
-        key = serialization.load_pem_private_key(key_pem, password=None)
-        certificate = (
-            x509.CertificateBuilder()
-            .subject_name(csr.subject)
-            .issuer_name(csr.subject)
-            .public_key(csr.public_key())
-            .serial_number(x509.random_serial_number())
-            .not_valid_before(CERTIFICATE.not_before)
-            .not_valid_after(CERTIFICATE.not_after)
-            .add_extension(csr.extensions[0].value, critical=False)
-            .sign(key, hashes.SHA384())
-        )
-        pem = certificate.public_bytes(serialization.Encoding.PEM).decode("ascii")
+    def test_supported_csrs_and_leaf_certificates(self):
+        """验证三种 CSR，以及下载时使用订单私钥校验证书。"""
         zerossl = ZeroSSL(SETTINGS, Mock())
-        with patch.object(
-            zerossl,
-            "_request",
-            return_value={"certificate.crt": pem, "ca_bundle.crt": pem},
+        other_key, _ = create_csr(DOMAIN.domain, "ECDSA", 384)
+        for key_type, length, curve, signature_hash in (
+            ("RSA", 4096, None, "sha256"),
+            ("ECDSA", 384, "secp384r1", "sha384"),
+            ("ECDSA", 512, "secp521r1", "sha512"),
         ):
-            self.assertEqual(
-                zerossl.download("zero-id", DOMAIN.domain, key_pem).fullchain, pem + pem
-            )
-            with self.assertRaisesRegex(JobError, "CertificateDomainMismatch"):
-                zerossl.download("zero-id", "other.example.com", key_pem)
+            with self.subTest(key_type=key_type, length=length):
+                key_pem, csr_pem = create_csr(DOMAIN.domain, key_type, length)
+                csr = x509.load_pem_x509_csr(csr_pem)
+                public_key = csr.public_key()
+                if curve is None:
+                    self.assertIsInstance(public_key, rsa.RSAPublicKey)
+                    self.assertEqual(public_key.key_size, 4096)
+                else:
+                    self.assertIsInstance(public_key, ec.EllipticCurvePublicKey)
+                    self.assertEqual(public_key.curve.name, curve)
+                self.assertEqual(csr.signature_hash_algorithm.name, signature_hash)
+                self.assertTrue(csr.is_signature_valid)
+                key = serialization.load_pem_private_key(key_pem, password=None)
+                certificate = (
+                    x509.CertificateBuilder()
+                    .subject_name(csr.subject)
+                    .issuer_name(csr.subject)
+                    .public_key(public_key)
+                    .serial_number(x509.random_serial_number())
+                    .not_valid_before(CERTIFICATE.not_before)
+                    .not_valid_after(CERTIFICATE.not_after)
+                    .add_extension(csr.extensions[0].value, critical=False)
+                    .sign(key, hashes.SHA384())
+                )
+                pem = certificate.public_bytes(serialization.Encoding.PEM).decode(
+                    "ascii"
+                )
+                with patch.object(
+                    zerossl,
+                    "_request",
+                    return_value={"certificate.crt": pem, "ca_bundle.crt": pem},
+                ):
+                    issued = zerossl.download("zero-id", DOMAIN.domain, key_pem)
+                    self.assertEqual(issued.fullchain, pem + pem)
+                    with self.assertRaisesRegex(JobError, "CertificateDomainMismatch"):
+                        zerossl.download("zero-id", "other.example.com", key_pem)
+                    with self.assertRaisesRegex(JobError, "CertificateKeyMismatch"):
+                        zerossl.download("zero-id", DOMAIN.domain, other_key)
+
+    def test_unsupported_certificate_key_settings(self):
+        """读取配置和生成 CSR 均拒绝不支持的算法与长度组合。"""
+        connection = MagicMock()
+        cursor = connection.cursor.return_value.__enter__.return_value
+        cursor.fetchone.return_value = {"name": "test"}
+        database = Database(connection)
+        for key_type, length in (
+            ("RSA", 2048),
+            ("RSA", 384),
+            ("ECDSA", 521),
+            ("ECDSA", 4096),
+            ("1", 4096),
+            ("rsa", 4096),
+            ("RSA ", 4096),
+        ):
+            with self.subTest(key_type=key_type, length=length):
+                cursor.fetchone.return_value = asdict(
+                    replace(
+                        SETTINGS,
+                        certificate_key_type=key_type,
+                        certificate_key_length=length,
+                    )
+                )
+                with self.assertRaisesRegex(JobError, "InvalidCertificateSettings"):
+                    database.settings()
+                with self.assertRaisesRegex(JobError, "UnsupportedCertificateKey"):
+                    create_csr(DOMAIN.domain, key_type, length)
 
     def test_does_not_delete_preexisting_dns_record(self):
         """验证借用的 DNS 记录在签发后保留。"""

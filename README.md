@@ -1,10 +1,10 @@
 # TEOCertManager
 
-一次性 Python Job。根据 MySQL 域名配置向 ZeroSSL 申请 ECC P-384 证书，通过 DNSPod 验证，上传到腾讯云 SSL，部署至 EdgeOne，并清理数据库记录的过期证书。
+一次性 Python Job。根据 MySQL 配置向 ZeroSSL 申请 RSA 或 ECDSA 证书，通过 DNSPod 验证，上传到腾讯云 SSL，部署至 EdgeOne，并清理数据库记录的过期证书。
 
 ## 初始化 MySQL
 
-在准备好的 MySQL 8 数据库中，由运维按编号依次执行 `support-files/sql/` 下尚未执行的脚本。升级到本版本需在启动 Job 前执行到 `0003_randomize_renewal_threshold.sql`。Job 的数据库账号需要读写这些表的权限。
+在准备好的 MySQL 8 数据库中，由运维按编号依次执行 `support-files/sql/` 下尚未执行的脚本。升级到本版本需在启动 Job 前执行到 `0004_add_certificate_key_settings.sql`。Job 的数据库账号需要读写这些表的权限。
 
 通过运维渠道填入 `job_settings` 的唯一一行，并添加已接入 EdgeOne 的域名。下列占位值由运维替换，正式凭据通过参数化操作录入。
 
@@ -16,7 +16,23 @@ INSERT INTO domains (zone_id, domain, dns_zone)
 VALUES ('<TEO Zone ID>', 'www.example.com', 'example.com');
 ```
 
-`tencent_session_token` 可用于临时凭据。`certificate_curve` 默认是 `secp384r1`。`certificate_validity_days` 默认是 `90`，`200` 和旧参数 `365` 选择 ZeroSSL 年度档位。签发的实际有效期取自证书。HTTP 超时和轮询时长可在 `job_settings` 中修改。
+`tencent_session_token` 可用于临时凭据。`certificate_validity_days` 默认是 `90`，`200` 和旧参数 `365` 选择 ZeroSSL 年度档位。签发的实际有效期取自证书。HTTP 超时和轮询时长可在 `job_settings` 中修改。
+
+在 `job_settings` 中直接填写大写密钥类型和整数长度。默认值和旧版 `certificate_curve` 迁移后的值均为 ECDSA 384。配置变更适用于新订单，进行中的订单继续使用已保存的私钥和 CSR。
+
+| `certificate_key_type` | `certificate_key_length` | 密钥 |
+| --- | --- | --- |
+| `RSA` | `4096` | RSA 4096 |
+| `ECDSA` | `384` | ECDSA P-384（`secp384r1`） |
+| `ECDSA` | `512` | ECDSA P-521（`secp521r1`，CSR 使用 SHA-512） |
+
+例如，切换到 RSA 4096 时同时更新两个字段，以满足数据库的组合约束。
+
+```sql
+UPDATE job_settings
+SET certificate_key_type = 'RSA', certificate_key_length = 4096
+WHERE id = 1;
+```
 
 `job_settings.renewal_threshold_min` 和 `renewal_threshold_max` 配置剩余有效期的比例范围，保留两位小数，需满足 `0 < min < max < 1`。默认 30%～50%，对应 90 天证书到期前 27～45 天。每轮 Job 以 0.01 为步长为每张待检查的证书抽取一次阈值，剩余有效期比例低于该阈值时发起续签。下轮运行重新抽取。升级时将旧版自定义阈值和其 75% 分别取两位小数作为上限和下限，必要时调整边界以保留有效范围。
 

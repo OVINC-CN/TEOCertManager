@@ -12,7 +12,14 @@ import pymysql
 from pymysql.connections import Connection
 from pymysql.cursors import DictCursor
 
-from .models import Certificate, Domain, JobError, Order, Settings
+from .models import (
+    CERTIFICATE_KEY_LENGTHS,
+    Certificate,
+    Domain,
+    JobError,
+    Order,
+    Settings,
+)
 
 
 def connect() -> Connection:
@@ -108,9 +115,9 @@ class Database:
             )
         ):
             raise JobError("读取任务配置", "MissingProviderCredentials")
-        if (
-            settings.certificate_curve != "secp384r1"
-            or settings.certificate_validity_days not in (90, 200, 365)
+        allowed_lengths = CERTIFICATE_KEY_LENGTHS.get(settings.certificate_key_type, ())
+        if settings.certificate_key_length not in allowed_lengths or (
+            settings.certificate_validity_days not in (90, 200, 365)
         ):
             raise JobError("读取任务配置", "InvalidCertificateSettings")
         if not 0 < settings.renewal_threshold_min < settings.renewal_threshold_max < 1:
