@@ -183,14 +183,17 @@ class CertificateJob:
                     return True
             reason = f"{reason}。{validity}"
 
+        key_type = self.settings.certificate_key_type
+        key_length = self.settings.certificate_key_length
         LOG.info(
-            "开始签发证书，%s。新证书申请有效期 %d 天，曲线 %s",
+            "开始签发证书，%s。新证书申请有效期 %d 天，密钥 %s %d",
             reason,
             self.settings.certificate_validity_days,
-            self.settings.certificate_curve,
+            key_type,
+            key_length,
             extra={"domain": domain.domain, "cert_id": domain.current_cert_id},
         )
-        private_key, csr = create_csr(domain.domain, self.settings.certificate_curve)
+        private_key, csr = create_csr(domain.domain, key_type, key_length)
         order = self.database.start_order(
             domain, self.settings.certificate_validity_days, private_key, csr
         )

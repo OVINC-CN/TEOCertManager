@@ -5,6 +5,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 
+CERTIFICATE_KEY_LENGTHS = {
+    "RSA": (4096,),
+    "ECDSA": (384, 512),
+}
+
 
 class JobError(Exception):
     """携带用于任务处理和日志的错误字段。"""
@@ -40,7 +45,8 @@ class Settings:
     tencent_secret_key: str = field(repr=False)
     tencent_session_token: str | None = field(repr=False)
     zerossl_api_key: str = field(repr=False)
-    certificate_curve: str
+    certificate_key_type: str
+    certificate_key_length: int
     certificate_validity_days: int
     http_timeout_seconds: int
     poll_interval_seconds: int

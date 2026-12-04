@@ -9,12 +9,17 @@ from typing import Any
 import requests
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 
-from .models import JobError, Settings
+from .models import CERTIFICATE_KEY_LENGTHS, JobError, Settings
 
 LOG = logging.getLogger(__name__)
+
+ECDSA_CSR_PARAMETERS = {
+    384: (ec.SECP384R1, hashes.SHA384),
+    512: (ec.SECP521R1, hashes.SHA512),
+}
 
 
 def normalize_dns(name: str) -> str:
@@ -22,19 +27,27 @@ def normalize_dns(name: str) -> str:
     return name.rstrip(".").lower()
 
 
-def create_csr(domain: str, curve: str) -> tuple[bytes, bytes]:
-    """为单个域名生成 P-384 私钥和用 SHA-384 签名的 CSR。"""
-    if curve != "secp384r1":
-        raise JobError("生成证书请求", "UnsupportedCertificateCurve")
+def create_csr(domain: str, key_type: str, key_length: int) -> tuple[bytes, bytes]:
+    """按配置为单个域名生成私钥和 CSR。"""
+    if key_length not in CERTIFICATE_KEY_LENGTHS.get(key_type, ()):
+        raise JobError("生成证书请求", "UnsupportedCertificateKey")
     try:
-        private_key = ec.generate_private_key(ec.SECP384R1())
+        if key_type == "RSA":
+            private_key = rsa.generate_private_key(
+                public_exponent=65537, key_size=key_length
+            )
+            signature_hash = hashes.SHA256()
+        else:
+            curve, hash_algorithm = ECDSA_CSR_PARAMETERS[key_length]
+            private_key = ec.generate_private_key(curve())
+            signature_hash = hash_algorithm()
         csr = (
             x509.CertificateSigningRequestBuilder()
             .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, domain)]))
             .add_extension(
                 x509.SubjectAlternativeName([x509.DNSName(domain)]), critical=False
             )
-            .sign(private_key, hashes.SHA384())
+            .sign(private_key, signature_hash)
         )
     except ValueError, TypeError:
         raise JobError("生成证书请求", "InvalidCertificateRequest") from None
@@ -163,7 +176,7 @@ class ZeroSSL:
     def download(
         self, order_id: str, domain: str, private_key: bytes
     ) -> IssuedCertificate:
-        """下载证书链，并在上传前检查域名、曲线、私钥和有效期。"""
+        """下载证书链，并校验证书域名、与订单私钥的匹配关系及有效期。"""
         body = self._request(
             "GET", f"certificates/{order_id}/download/json", "下载 ZeroSSL 证书"
         )
@@ -184,11 +197,6 @@ class ZeroSSL:
             normalize_dns(value) for value in san.get_values_for_type(x509.DNSName)
         }:
             raise JobError("校验 ZeroSSL 证书", "CertificateDomainMismatch")
-        if (
-            not isinstance(public_key, ec.EllipticCurvePublicKey)
-            or public_key.curve.name != "secp384r1"
-        ):
-            raise JobError("校验 ZeroSSL 证书", "CertificateCurveMismatch")
         if public_key != key.public_key():
             raise JobError("校验 ZeroSSL 证书", "CertificateKeyMismatch")
         if (
