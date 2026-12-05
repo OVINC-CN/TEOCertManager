@@ -554,6 +554,15 @@ class ClientAndLogTest(unittest.TestCase):
             with self.assertRaisesRegex(JobError, "HTTP502"):
                 zerossl.get("zero-id")
 
+        session.request.assert_called_with(
+            "GET",
+            "https://api.zerossl.com/certificates/zero-id",
+            headers={"Authorization": f"ApiKey {SETTINGS.zerossl_api_key}"},
+            data=None,
+            timeout=SETTINGS.http_timeout_seconds,
+            allow_redirects=False,
+        )
+
         formatter = main.JsonFormatter()
         success, error = [
             json.loads(formatter.format(record)) for record in logs.records
