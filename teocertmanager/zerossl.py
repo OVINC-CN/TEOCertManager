@@ -85,7 +85,7 @@ class ZeroSSL:
             response = self.session.request(
                 method,
                 f"https://api.zerossl.com/{path}",
-                params={"access_key": self.api_key},
+                headers={"Authorization": f"ApiKey {self.api_key}"},
                 data=data,
                 timeout=self.timeout,
                 allow_redirects=False,
