@@ -178,7 +178,9 @@ class ZeroSSL:
     ) -> IssuedCertificate:
         """下载证书链，并校验证书域名、与订单私钥的匹配关系及有效期。"""
         body = self._request(
-            "GET", f"certificates/{order_id}/download/json", "下载 ZeroSSL 证书"
+            "GET",
+            f"certificates/{order_id}/download/json?include_cross_signed=1",
+            "下载 ZeroSSL 证书",
         )
         try:
             leaf_pem = body["certificate.crt"].strip()
