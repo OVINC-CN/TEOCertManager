@@ -69,7 +69,7 @@ class IssuedCertificate:
 
 
 class ZeroSSL:
-    """封装证书申请、DNS 验证、状态查询和证书下载。"""
+    """封装证书申请、DNS 验证、状态查询、下载和吊销。"""
 
     def __init__(self, settings: Settings, session: requests.Session) -> None:
         """使用数据库提供的 API 密钥和超时设置。"""
@@ -144,6 +144,31 @@ class ZeroSSL:
     def get(self, order_id: str) -> dict[str, Any]:
         """读取订单的最新签发状态。"""
         return self._request("GET", f"certificates/{order_id}", "查询 ZeroSSL 订单")
+
+    def revoke_if_unexpired(self, order_id: str) -> bool:
+        """查询 ZeroSSL 状态，仅吊销仍在有效期内的已签发证书。"""
+        certificate = self.get(order_id)
+        status = certificate.get("status")
+        if status in ("expired", "revoked", "cancelled", "draft", "pending_validation"):
+            return False
+        if status not in ("issued", "expiring_soon"):
+            raise JobError("查询 ZeroSSL 订单", "UnexpectedZeroSSLOrderStatus")
+
+        try:
+            expires_at = datetime.fromisoformat(certificate["expires"])
+        except KeyError, TypeError, ValueError:
+            raise JobError("查询 ZeroSSL 订单", "InvalidZeroSSLExpiration") from None
+        if expires_at.tzinfo is None:
+            expires_at = expires_at.replace(tzinfo=UTC)
+        if expires_at <= datetime.now(UTC):
+            return False
+
+        result = self._request(
+            "POST", f"certificates/{order_id}/revoke", "吊销 ZeroSSL 证书"
+        )
+        if result.get("success") != 1:
+            raise JobError("吊销 ZeroSSL 证书", "InvalidZeroSSLRevocationResponse")
+        return True
 
     def verify(self, order_id: str) -> dict[str, Any] | None:
         """触发 CNAME 验证，权威解析尚未可见时交给任务继续轮询。"""

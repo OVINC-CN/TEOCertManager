@@ -78,10 +78,17 @@ class CertificateJob:
                     },
                 )
 
-        expired_ids = self.database.expired_certificate_ids(datetime.now(UTC))
-        LOG.info("开始清理过期证书 count=%d", len(expired_ids))
-        for cert_id in expired_ids:
+        expired_certificates = self.database.expired_certificates(datetime.now(UTC))
+        LOG.info("开始清理过期证书 count=%d", len(expired_certificates))
+        for cert_id, zerossl_id in expired_certificates:
             try:
+                if zerossl_id:
+                    self.database.check_connection()
+                    if self.zerossl.revoke_if_unexpired(zerossl_id):
+                        LOG.info(
+                            "ZeroSSL 证书已吊销",
+                            extra={"cert_id": cert_id, "zerossl_id": zerossl_id},
+                        )
                 self.database.check_connection()
                 was_deleted, request_id = self.cloud.delete_certificate(cert_id)
                 self.database.mark_deleted(cert_id)
@@ -95,7 +102,7 @@ class CertificateJob:
                 LOG.error(
                     "过期证书删除失败，%s",
                     error_details(exc, "清理过期证书"),
-                    extra={"cert_id": cert_id},
+                    extra={"cert_id": cert_id, "zerossl_id": zerossl_id},
                 )
 
         LOG.info(
