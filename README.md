@@ -4,7 +4,7 @@
 
 ## 初始化 MySQL
 
-在准备好的 MySQL 8 数据库中，由运维按编号依次执行 `support-files/sql/` 下尚未执行的脚本。升级到本版本需在启动 Job 前执行到 `0004_add_certificate_key_settings.sql`。Job 的数据库账号需要读写这些表的权限。
+在准备好的 MySQL 8 数据库中，由运维按编号依次执行 `support-files/sql/` 下尚未执行的脚本。升级到本版本需在启动 Job 前执行到 `0005_add_certificate_metadata.sql`。Job 的数据库账号需要读写这些表的权限。
 
 通过运维渠道填入 `job_settings` 的唯一一行，并添加已接入 EdgeOne 的域名。下列占位值由运维替换，正式凭据通过参数化操作录入。
 
@@ -39,6 +39,8 @@ WHERE id = 1;
 腾讯云账号需要 DNSPod 的 `DescribeRecordList`、`DescribeRecord`、`CreateRecord`、`DeleteRecord`，SSL 的 `UploadCertificate`、`DescribeCertificate`、`DeleteCertificate`，以及 EdgeOne 的 `DescribeAccelerationDomains`、`ModifyHostsCertificate` 权限。仓库中的 Job 每个域名管理一张 TEO 服务端证书，绑定时向 TEO 提交该证书 ID。
 
 `domains.current_cert_id` 默认为 `NULL`。如要纳入已存在的证书，先把它的 ID 和 UTC 起止时间录入 `certificates`（如有 ZeroSSL 证书 ID，可同时填入 `zerossl_id`），再更新域名引用。清理本地记录已过期的证书时，Job 会先查询关联证书在 ZeroSSL 的状态，吊销已签发且仍在有效期内的证书，再提交腾讯云删除。查询或吊销失败的证书留待下次清理重试。数据库及其备份应限制访问，因为其中保存云端凭据以及尚未上传的证书私钥。
+
+Job 上传新签发的证书后，将申请域名写入 `certificates.common_name`，并将入库时的 UTC 时间写入 `certificates.issued_at`，精确到微秒。重复保存同一张证书时保留已记录的 `issued_at`。历史证书的这两个字段迁移后为 `NULL`，手工导入时可填写已知值。
 
 ## 运行
 

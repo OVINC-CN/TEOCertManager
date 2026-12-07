@@ -137,14 +137,15 @@ class Database:
         """读取指定证书，并把数据库的 UTC 时间映射为带时区的时间。"""
         with self.connection.cursor() as cursor:
             cursor.execute(
-                "SELECT cert_id, not_before, not_after, deleted_at "
+                "SELECT cert_id, common_name, issued_at, "
+                "not_before, not_after, deleted_at "
                 "FROM certificates WHERE cert_id = %s",
                 (cert_id,),
             )
             row = cursor.fetchone()
         if row is None:
             raise JobError("读取证书历史", "MissingCertificate")
-        for name in ("not_before", "not_after", "deleted_at"):
+        for name in ("not_before", "not_after", "deleted_at", "issued_at"):
             if row[name] is not None:
                 row[name] = row[name].replace(tzinfo=UTC)
         return Certificate(**row)
@@ -196,14 +197,24 @@ class Database:
             )
 
     def save_upload(self, order: Order, certificate: Certificate) -> Order:
-        """原子保存证书 ID 和上传进度，然后清除数据库中的临时密钥。"""
-        values = (order.zerossl_id, certificate.not_before, certificate.not_after)
+        """原子保存证书元数据和上传进度，然后清除数据库中的临时密钥。"""
+        values = (
+            order.zerossl_id,
+            certificate.not_before,
+            certificate.not_after,
+            certificate.common_name,
+        )
         with self._transaction() as cursor:
             cursor.execute(
-                """INSERT INTO certificates (cert_id, zerossl_id, not_before, not_after)
-                   VALUES (%s, %s, %s, %s)
+                """INSERT INTO certificates (
+                       cert_id, zerossl_id, not_before, not_after,
+                       common_name, issued_at
+                   )
+                   VALUES (%s, %s, %s, %s, %s, UTC_TIMESTAMP(6))
                    ON DUPLICATE KEY UPDATE
                        zerossl_id = %s, not_before = %s, not_after = %s,
+                       common_name = %s,
+                       issued_at = COALESCE(issued_at, UTC_TIMESTAMP(6)),
                        deleted_at = NULL""",
                 (certificate.cert_id, *values, *values),
             )

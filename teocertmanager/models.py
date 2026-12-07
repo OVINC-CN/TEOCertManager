@@ -68,12 +68,14 @@ class Domain:
 
 @dataclass(frozen=True)
 class Certificate:
-    """证书中心 ID 和从 X.509 证书读取的 UTC 有效期。"""
+    """证书中心 ID、申请域名和 UTC 时间。"""
 
     cert_id: str
     not_before: datetime
     not_after: datetime
     deleted_at: datetime | None = None
+    common_name: str | None = None
+    issued_at: datetime | None = None
 
     def needs_renewal(self, now: datetime, threshold: Decimal) -> bool:
         """以整数微秒比较剩余有效期比例，恰好等于阈值时跳过续签。"""
