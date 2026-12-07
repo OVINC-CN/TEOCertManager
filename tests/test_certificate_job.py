@@ -321,6 +321,11 @@ class CertificateJobTest(unittest.TestCase):
         self.assertEqual(self.cloud.bind_certificate.call_count, 2)
         self.zerossl.create.assert_called_once()
         self.cloud.upload_certificate.assert_called_once()
+        self.database.save_upload.assert_called_once()
+        self.assertEqual(
+            self.database.save_upload.call_args.args[1],
+            replace(CERTIFICATE, common_name=DOMAIN.domain),
+        )
         self.cloud.remove_challenge.assert_called_once()
         self.database.set_current.assert_called_once_with(DOMAIN, CERTIFICATE.cert_id)
         self.database.remove_order.assert_called_once()

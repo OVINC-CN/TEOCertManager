@@ -315,7 +315,13 @@ class CertificateJob:
             issued.fullchain, order.private_key_pem
         )
         order = self.database.save_upload(
-            order, Certificate(cert_id, issued.not_before, issued.not_after)
+            order,
+            Certificate(
+                cert_id,
+                issued.not_before,
+                issued.not_after,
+                common_name=domain.domain,
+            ),
         )
         LOG.info(
             "证书已上传，有效期至 %s",
