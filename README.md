@@ -38,7 +38,7 @@ WHERE id = 1;
 
 腾讯云账号需要 DNSPod 的 `DescribeRecordList`、`DescribeRecord`、`CreateRecord`、`DeleteRecord`，SSL 的 `UploadCertificate`、`DescribeCertificate`、`DeleteCertificate`，以及 EdgeOne 的 `DescribeAccelerationDomains`、`ModifyHostsCertificate` 权限。仓库中的 Job 每个域名管理一张 TEO 服务端证书，绑定时向 TEO 提交该证书 ID。
 
-`domains.current_cert_id` 默认为 `NULL`。如要纳入已存在的证书，先把它的 ID 和 UTC 起止时间录入 `certificates`，再更新域名引用。数据库中的过期证书均会直接提交腾讯云删除。数据库及其备份应限制访问，因为其中保存云端凭据以及尚未上传的证书私钥。
+`domains.current_cert_id` 默认为 `NULL`。如要纳入已存在的证书，先把它的 ID 和 UTC 起止时间录入 `certificates`（如有 ZeroSSL 证书 ID，可同时填入 `zerossl_id`），再更新域名引用。清理本地记录已过期的证书时，Job 会先查询关联证书在 ZeroSSL 的状态，吊销已签发且仍在有效期内的证书，再提交腾讯云删除。查询或吊销失败的证书留待下次清理重试。数据库及其备份应限制访问，因为其中保存云端凭据以及尚未上传的证书私钥。
 
 ## 运行
 

@@ -238,15 +238,15 @@ class Database:
                 (order.domain_id, order.attempt_id),
             )
 
-    def expired_certificate_ids(self, now: datetime) -> list[str]:
-        """只从本地证书历史中筛选已过期且尚未删除的证书。"""
+    def expired_certificates(self, now: datetime) -> list[tuple[str, str | None]]:
+        """读取待清理证书的腾讯云 ID 和 ZeroSSL ID。"""
         with self.connection.cursor() as cursor:
             cursor.execute(
-                "SELECT cert_id FROM certificates "
+                "SELECT cert_id, zerossl_id FROM certificates "
                 "WHERE deleted_at IS NULL AND not_after <= %s ORDER BY not_after",
                 (now,),
             )
-            return [row["cert_id"] for row in cursor.fetchall()]
+            return [(row["cert_id"], row["zerossl_id"]) for row in cursor.fetchall()]
 
     def mark_deleted(self, cert_id: str) -> None:
         """原子标记云端已删除证书并清空仍引用它的当前指针。"""

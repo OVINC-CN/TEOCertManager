@@ -11,7 +11,7 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from types import SimpleNamespace
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -129,7 +129,7 @@ class CertificateJobTest(unittest.TestCase):
             domain,
             replace(domain, id=2, domain="other.example.com"),
         ]
-        self.database.expired_certificate_ids.return_value = []
+        self.database.expired_certificates.return_value = []
 
         with patch("teocertmanager.job.randint", side_effect=[30, 50]) as draw:
             self.assertEqual(self.job.run(), 0)
@@ -157,7 +157,7 @@ class CertificateJobTest(unittest.TestCase):
             current_cert_id=CERTIFICATE.cert_id,
         )
         self.database.domains.return_value = [DOMAIN, existing]
-        self.database.expired_certificate_ids.return_value = []
+        self.database.expired_certificates.return_value = []
         self.cloud.acceleration_domain_exists.side_effect = [False, True]
 
         with self.assertLogs("teocertmanager.job", level="INFO") as logs:
@@ -191,7 +191,7 @@ class CertificateJobTest(unittest.TestCase):
         self.database.domains.return_value = [
             replace(DOMAIN, current_cert_id=CERTIFICATE.cert_id)
         ]
-        self.database.expired_certificate_ids.return_value = []
+        self.database.expired_certificates.return_value = []
         self.cloud.acceleration_domain_exists.side_effect = JobError(
             "DescribeAccelerationDomains",
             "UnauthorizedOperation.NoPermission",
@@ -222,7 +222,7 @@ class CertificateJobTest(unittest.TestCase):
         self.database.domains.return_value = [
             replace(DOMAIN, current_cert_id="old-cert")
         ]
-        self.database.expired_certificate_ids.return_value = []
+        self.database.expired_certificates.return_value = []
         self.database.order.return_value = Order(
             DOMAIN.id,
             "attempt",
@@ -355,12 +355,17 @@ class CertificateJobTest(unittest.TestCase):
         self.database.remove_order.assert_called_once()
 
     def test_cleanup_continues_after_failures(self):
-        """域名失败和单个过期证书删除失败都不会跳过后续清理。"""
+        """域名、ZeroSSL 或腾讯云请求失败时继续清理后续证书。"""
         self.database.domains.return_value = [replace(DOMAIN, domain="invalid-domain")]
-        self.database.expired_certificate_ids.return_value = [
-            "expired-failed",
-            "expired-delete",
-            "expired-gone",
+        self.database.expired_certificates.return_value = [
+            ("revoke-failed", "zero-failed"),
+            ("delete-failed", None),
+            ("expired-delete", "zero-active"),
+            ("expired-gone", None),
+        ]
+        self.zerossl.revoke_if_unexpired.side_effect = [
+            JobError("吊销 ZeroSSL 证书", "revocation_failed"),
+            True,
         ]
         self.cloud.delete_certificate.side_effect = [
             JobError("DeleteCertificate", "Failure"),
@@ -368,12 +373,24 @@ class CertificateJobTest(unittest.TestCase):
             (False, ""),
         ]
 
+        cleanup = Mock()
+        cleanup.attach_mock(self.zerossl.revoke_if_unexpired, "check_zerossl")
+        cleanup.attach_mock(self.cloud.delete_certificate, "delete_certificate")
+        cleanup.attach_mock(self.database.mark_deleted, "mark_deleted")
         with self.assertLogs("teocertmanager.job", level="ERROR") as logs:
             self.assertEqual(self.job.run(), 1)
-        self.assertEqual(len(logs.output), 2)
+        self.assertEqual(len(logs.output), 3)
         self.assertEqual(
-            [call.args[0] for call in self.database.mark_deleted.call_args_list],
-            ["expired-delete", "expired-gone"],
+            cleanup.mock_calls,
+            [
+                call.check_zerossl("zero-failed"),
+                call.delete_certificate("delete-failed"),
+                call.check_zerossl("zero-active"),
+                call.delete_certificate("expired-delete"),
+                call.mark_deleted("expired-delete"),
+                call.delete_certificate("expired-gone"),
+                call.mark_deleted("expired-gone"),
+            ],
         )
 
 
@@ -538,6 +555,45 @@ class ClientAndLogTest(unittest.TestCase):
         request = cloud.ssl.DeleteCertificate.call_args.args[0]
         self.assertEqual(request.CertificateId, CERTIFICATE.cert_id)
         self.assertIs(request.IsCheckResource, False)
+
+    def test_zerossl_revokes_only_unexpired_issued_certificates(self):
+        """根据 ZeroSSL 的状态及 UTC 到期时间决定是否调用吊销接口。"""
+        for status, days, should_revoke in (
+            ("issued", 1, True),
+            ("issued", -1, False),
+            ("expired", -1, False),
+            ("revoked", 1, False),
+        ):
+            with self.subTest(status=status, days=days):
+                expires = (NOW + timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S")
+                certificate = json.dumps({"status": status, "expires": expires})
+                session = Mock()
+                session.request.side_effect = [
+                    self._response(certificate, 200),
+                    self._response('{"success": 1}', 200),
+                ]
+                zerossl = ZeroSSL(SETTINGS, session)
+
+                self.assertIs(zerossl.revoke_if_unexpired("zero-id"), should_revoke)
+                url = "https://api.zerossl.com/certificates/zero-id"
+                expected_requests = [("GET", url)]
+                if should_revoke:
+                    expected_requests.append(("POST", f"{url}/revoke"))
+                self.assertEqual(
+                    [request.args for request in session.request.call_args_list],
+                    expected_requests,
+                )
+
+    def test_zerossl_requires_revocation_confirmation(self):
+        """吊销接口未确认成功时让清理任务重试。"""
+        expires = (NOW + timedelta(days=1)).isoformat()
+        session = Mock()
+        session.request.side_effect = [
+            self._response(json.dumps({"status": "issued", "expires": expires}), 200),
+            self._response("{}", 200),
+        ]
+        with self.assertRaisesRegex(JobError, "InvalidZeroSSLRevocationResponse"):
+            ZeroSSL(SETTINGS, session).revoke_if_unexpired("zero-id")
 
     def test_zerossl_logs_success_and_invalid_response_bodies(self):
         """ZeroSSL 响应在业务解析前完整写入 msg。"""
